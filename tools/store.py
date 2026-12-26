@@ -4,14 +4,22 @@
 python3 tools/store.py read "<Google Maps place or list links, or shared text containing them>"
 python3 tools/store.py read - < FILE       (read links from a file)
 python3 tools/store.py add < NEW.json      (one place object, or an array of them)
+python3 tools/store.py update < CHANGES.json   (objects with an id and the fields to change; null removes a field)
+python3 tools/store.py remove ID...        (remove places for good)
+python3 tools/store.py show                (print all places as JSON)
+python3 tools/store.py todo                (print places that were added on the page and still have no details)
 python3 tools/store.py check
+
+Places are kept in places.json, or in Cloudflare once the owner has moved them there (docs/sync.en.md).
+Changing places in Cloudflare needs the sync password, from the variable FOOD_LIST_KEY or the file KEY_FILE below.
 """
 
-import base64, http.client, json, os, re, struct, sys, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, http.client, json, os, re, struct, sys, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PLACES = ROOT / 'places.json'
+KEY_FILE = Path.home() / '.config' / 'food-list' / 'key'  # outside the project, which is public
 KEYS = [
     'id',
     'placeId',
@@ -31,6 +39,7 @@ KEYS = [
     'reviews',
     'rated',
     'photo',
+    'source',
 ]
 LIST_MAX = 500
 EXAMPLES = {'example-1', 'example-2'}
@@ -43,7 +52,64 @@ def fail(msg):
     sys.exit('Error: ' + msg)
 
 
+def sync_url():
+    text = (ROOT / 'config.js').read_text(encoding='utf-8')
+    m = re.search(r'^\s*syncUrl:\s*([\'"])(.*?)\1', text, re.M)
+    url = m[2].strip().rstrip('/') if m else ''
+    if url and not re.match(r'https://|http://(127\.0\.0\.1|localhost)(:\d+)?$', url):
+        fail('syncUrl in config.js must start with https://')
+    return url
+
+
+def call(method, path, body=None, key=None):
+    headers = {'User-Agent': 'food-list', 'Content-Type': 'application/json'}
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+    req = urllib.request.Request(sync_url() + path, data=data, headers=headers, method=method)
+    try:
+        # Never follow a redirect, which could send the password to another site.
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as reply:
+            return json.load(reply)
+    except urllib.error.HTTPError as e:
+        try:
+            why = json.load(e).get('error')
+        except (ValueError, AttributeError):
+            why = ''
+        if e.code == 401:
+            fail('the sync password is wrong')
+        fail(f'the sync service refused the request: {why or "HTTP " + str(e.code)}')
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        fail(f'cannot reach the sync service: {e}')
+
+
+def read_key():
+    key = os.environ.get('FOOD_LIST_KEY', '').strip()
+    if not key and KEY_FILE.is_file():
+        key = KEY_FILE.read_text(encoding='utf-8').strip()
+    if not key:
+        fail(
+            f'the places are in Cloudflare, and changing them needs the sync password. Ask the user to save it in {KEY_FILE}'
+        )
+    return key
+
+
+def in_cloud():
+    """Return the places kept in Cloudflare, or None when places.json is still in use."""
+    if not sync_url():
+        return None
+    reply = call('GET', '/places')
+    if not isinstance(reply, dict) or not isinstance(reply.get('places'), list):
+        fail('the sync service sent an unexpected reply')
+    return reply['places'] if reply.get('ready') else None
+
+
 def load():
+    cloud = in_cloud()
+    return load_file() if cloud is None else cloud
+
+
+def load_file():
     try:
         data = json.loads(PLACES.read_text(encoding='utf-8'))
     except json.JSONDecodeError as e:
@@ -244,6 +310,8 @@ def problems(p, prices):
         for k in ('id', 'placeId', 'url', 'city', 'price', 'note', 'addr', 'tel', 'rated', 'photo')
         if not text(k)
     ]
+    if p.get('source') not in (None, 'web'):
+        e.append('source must be "web" or left out')
     if text('url') and p.get('url') and not p['url'].startswith('https://'):
         e.append('url must start with https://')
     if ('lat' in p) != ('lng' in p):
@@ -286,25 +354,82 @@ def validate(data):
         fail('\n' + '\n'.join(bad))
 
 
-def add():
+def tidy(p):
+    return {k: p[k] for k in KEYS if p.get(k) not in (None, '')}
+
+
+def store(data, changed, removed):
+    """Save the whole list to places.json, or only what changed to Cloudflare. Return where it went."""
+    if in_cloud() is None:
+        tmp = PLACES.with_suffix('.tmp')
+        text = json.dumps([tidy(p) for p in data], ensure_ascii=False, indent=1) + '\n'
+        tmp.write_text(text, encoding='utf-8')
+        os.replace(tmp, PLACES)
+        return 'places.json'
+    key = read_key()
+    for p in reversed(changed):  # each new place goes first
+        call('PUT', '/places/' + urllib.parse.quote(p['id'], safe=''), tidy(p), key)
+    for i in removed:
+        call('DELETE', '/places/' + urllib.parse.quote(i, safe=''), None, key)
+    return 'Cloudflare, already online'
+
+
+def read_input():
     try:
         new = json.load(sys.stdin)
     except json.JSONDecodeError as e:
         fail(f'the input is not valid JSON, line {e.lineno}: {e.msg}')
     new = new if isinstance(new, list) else [new]
     if not new:
-        fail('no places to add')
-    old = load()
+        fail('no places in the input')
+    return new
+
+
+def add():
+    new, old = read_input(), load()
     kept = [p for p in old if not (isinstance(p, dict) and p.get('id') in EXAMPLES)]
     data = new + kept
     validate(data)
-    data = [{k: p[k] for k in KEYS if p.get(k) not in (None, '')} for p in data]
-    tmp = PLACES.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
-    os.replace(tmp, PLACES)
+    for p in new:
+        if not p.get('id'):
+            p['id'] = 'p' + hashlib.sha256(p['name'].encode()).hexdigest()[:12]
+    validate(data)
+    examples = [p['id'] for p in old if isinstance(p, dict) and p.get('id') in EXAMPLES]
+    where = store(data, new, examples)
     print(f'Added {len(new)}: ' + ', '.join(p['name'] for p in new) + f'. Total: {len(data)}.')
-    if len(kept) != len(old):
+    if examples:
         print('Example places removed.')
+    print(f'Saved to {where}.')
+
+
+def update():
+    changes, data, done = read_input(), load(), []
+    for c in changes:
+        i = c.get('id') if isinstance(c, dict) else None
+        old = next((p for p in data if i and p.get('id') == i), None)
+        if not old:
+            fail(f'no place has the id {i}')
+        new = {k: v for k, v in {**old, **c}.items() if v is not None}
+        data[data.index(old)] = new
+        done.append(new)
+    validate(data)
+    where = store(data, done, [])
+    print(f'Updated {len(done)}: ' + ', '.join(p['name'] for p in done) + f'. Saved to {where}.')
+
+
+def needs_details(p):
+    """True for places added on the page. Once anything was looked up, a place is not listed again."""
+    return not any(p.get(k) for k in ('city', 'price', 'hours', 'addr', 'tel'))
+
+
+def remove(ids):
+    data = load()
+    gone = [p for p in data if p.get('id') in ids]
+    missing = set(ids) - {p['id'] for p in gone}
+    if missing:
+        fail('no place has the id ' + ', '.join(sorted(missing)))
+    where = store([p for p in data if p.get('id') not in ids], [], [p['id'] for p in gone])
+    print(f'Removed {len(gone)}: ' + ', '.join(p['name'] for p in gone) + f'. Saved to {where}.')
 
 
 if __name__ == '__main__':
@@ -313,6 +438,16 @@ if __name__ == '__main__':
         read(sys.stdin.read() if sys.argv[2:] == ['-'] else ' '.join(sys.argv[2:]))
     elif cmd == 'add':
         add()
+    elif cmd == 'update':
+        update()
+    elif cmd == 'remove' and len(sys.argv) > 2:
+        remove(sys.argv[2:])
+    elif cmd == 'show':
+        print(json.dumps(load(), ensure_ascii=False, indent=1))
+    elif cmd == 'todo':
+        waiting = [p for p in load() if needs_details(p)]
+        print(json.dumps(waiting, ensure_ascii=False, indent=1))
+        print(f'To do: {len(waiting)}.', file=sys.stderr)
     elif cmd == 'check':
         d = load()
         validate(d)

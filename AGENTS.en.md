@@ -33,6 +33,9 @@ Check `places.json` before you start. If it is empty or has only the example pla
 - When adding places, you may change only `places.json`, and you must use `tools/store.py add`.
 - When the tool reports an error, you must fix the data. You must not change the tool or skip the check.
 - You must not write keys, passwords, or private information to any file. This project is public.
+- The places may have been moved to Cloudflare (see [docs/sync.en.md](docs/sync.en.md)). `tools/store.py` decides by itself where to read and write. When it reports `Saved to Cloudflare`, the change is already online: you must not change `places.json` as well, and there is nothing to commit.
+- When the tool says the sync password is missing, you must ask the user to save it in the file it names. You must not ask the user to paste the password, and you must not read or show that file.
+- Places the user deleted on the page stay in the data. This is expected; you must not remove them because of it. Change or deploy `worker/` only when the user explicitly asks. Pushing a change in `worker/` may deploy it to Cloudflare automatically, so you must tell the user and get their approval before you push.
 - You must not change GitHub permissions, Pages settings, or key settings, and you must not force-push.
 
 ## 2. Commands
@@ -42,7 +45,11 @@ Check `places.json` before you start. If it is empty or has only the example pla
 | Read a place, a list, or several links | `python3 tools/store.py read "<link or shared text>"` |
 | Read links from a file                 | `python3 tools/store.py read - < file`                |
 | Add places                             | `python3 tools/store.py add < file`                   |
-| Check `places.json`                    | `python3 tools/store.py check`                        |
+| Change some fields of a place          | `python3 tools/store.py update < FILE`                |
+| Remove a place completely              | `python3 tools/store.py remove <id>`                  |
+| Show places that still need details    | `python3 tools/store.py todo`                         |
+| Show all places                        | `python3 tools/store.py show`                         |
+| Check the places                       | `python3 tools/store.py check`                        |
 
 ## 3. Adding one place
 
@@ -132,6 +139,15 @@ Special cases:
 | An item has `error`                               | Skip it and include it in the report                                  |
 | No category fits                                  | Use `["未分類"]` and make all suggestions at the end                  |
 
+### Complete places added on the page
+
+When the places are in Cloudflare, the user confirms and adds new places from the list on the page. These have only a name, location, note, and the categories the user confirmed. When the user asks you to categorize them or fill in details:
+
+1. Run `todo` to list the places that still need work. If there are none, say so.
+2. Look up each place as described in 3.2. You must fill in `city`. Choose categories as described in 3.3 only for places in 「未分類」. The user confirmed the categories of the others and any existing `tags`: you must not change them, but mention any that look wrong in the report.
+3. Run `update` about every 10 places, with only the fields you found. You must not change existing content other than `name`, and `name` only when it contains an address or extra text.
+4. Run `check` at the end and report as described in section 9.
+
 ### If the list cannot be read
 
 - With a browser: open the address in the error message and run the full contents of `tools/read-google-list.js`. It takes about 4 seconds per place. You must not use or reload the page while it runs. Wait until `window.__list.done` is `true`, `error` is empty, and `items` and `failed` together equal `total`. Then save `items` to a temporary file outside the project and read it with `read -`. `failed` holds the names of places whose link could not be read. You must not ignore them. Count them as failed in the report.
@@ -141,9 +157,10 @@ Special cases:
 
 ### 5.1 Change or delete a place
 
-1. Change only the places and fields the user named.
-2. Run `python3 tools/store.py check`.
-3. Commit as described in section 6.
+1. Find the `id` of the place with `show`.
+2. Change only the places and fields the user named. To change a place, use `update` with the `id` and the fields to change, such as `{"id": "123", "price": "200 以下"}`. A value of `null` removes the field. To delete a place, use `remove`.
+3. Run `python3 tools/store.py check`.
+4. Commit as described in section 6.
 
 ### 5.2 Add, rename, or delete a category
 
@@ -156,6 +173,8 @@ Change `categories` in `config.js` only when the user explicitly asks.
 Then run `check` and report how many places changed. `config.js` and `places.json` must be in the same commit.
 
 ## 6. Committing and publishing
+
+When the places are in Cloudflare, they are public as soon as they are written and need no commit. If the user said not to publish yet, you must not write them. The rules below apply to `places.json` and `config.js`.
 
 If the project has a Git remote, commit and push to the current branch when you finish. If the user said not to publish yet, do not commit or push.
 
@@ -196,10 +215,11 @@ If the project has a Git remote, commit and push to the current branch when you 
 
 Nobody can answer questions during a scheduled run, so follow these rules:
 
-- Read the list with `read` and add only new places as described in section 4. You must not change or delete existing places.
+- When the places are in `places.json`, read the list with `read` and add only new places as described in section 4. You must not change or delete existing places.
+- When the places are in Cloudflare, only use `todo` to complete the places the user has already added. You must not add new places from the list yourself, because the user confirms them on the page first.
 - If there are no new places, do not change any file or commit.
 - If the list cannot be read, stop and report it without changing any file.
-- Commit and push only if the user agreed to automatic publishing when the schedule was created.
+- Commit and push, or write to Cloudflare, only if the user agreed to automatic publishing when the schedule was created. Otherwise, only report the new places you found.
 
 ## 8. Changing the code
 

@@ -1,0 +1,22 @@
+{
+  "name": "food-list-sync",
+  "main": "index.js",
+  "compatibility_date": "2026-10-01",
+  "vars": {
+    // Pages allowed to call this Worker, separated by commas. Use the origin only, without a path.
+    "ALLOWED_ORIGINS": "https://<account>.github.io",
+  },
+  // When to check the Google Maps list, in UTC. This is every day at 21:00 in Taiwan. It runs only if the owner
+  // turned on the daily check on the page.
+  "triggers": { "crons": ["0 13 * * *"] },
+  // Suggests categories for new places. Workers AI has a free daily allowance.
+  "ai": { "binding": "AI" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "food-list-sync",
+      // Replace with the ID printed by "wrangler d1 create". It is not a secret.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+    },
+  ],
+}

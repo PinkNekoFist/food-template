@@ -73,7 +73,7 @@
 ### 方法二：使用網頁編輯模式
 
 1. 在網址最後加上 `?edit`，例如 `https://<帳號>.github.io/<專案名稱>/?edit`。
-2. 按「新增店家」，貼上 Google 地圖的完整網址，再補上其他欄位。
+2. 按「新增店家」，貼上 Google 地圖的完整網址，按「儲存」。分類、價格和營業時間，之後按店家的「編輯」補上。
 3. 按「下載 places.json」。
 4. 按「上傳到 GitHub」，拖入檔案，再按「Commit changes」。
 
@@ -83,7 +83,11 @@
 - 修改會先存在瀏覽器裡，上傳後才會公開。
 - 其他人也能打開 `?edit`，但沒有你的 GitHub 權限，不能改你的網頁。
 
-### 方法三：直接編輯檔案
+### 方法三：登入後直接新增
+
+設定 [Cloudflare 同步](docs/sync.md)後，可以登入網頁，貼上店家的連結，或從 Google 地圖清單匯入新店。不用下載檔案或推送到 GitHub，手機也能用。
+
+### 方法四：直接編輯檔案
 
 編輯 `places.json`，格式見[店家資料格式](docs/data-format.md)。
 
@@ -130,17 +134,20 @@
 
 所有設定都在 `config.js`。
 
-| 設定                 | 說明                                          | 預設值         |
-| -------------------- | --------------------------------------------- | -------------- |
-| `title`              | 網頁標題                                      | `我的口袋名單` |
-| `startPoints`        | 計算距離的出發點；`[]` 會使用所有店家的中心點 | 台北車站       |
-| `categories`         | 大類與顏色                                    | 十三個大類     |
-| `prices`             | 每人價格的級距                                | 四個級距       |
-| `currency`           | 貨幣符號                                      | `$`            |
-| `timeZone`           | 判斷「營業中」的時區                          | `Asia/Taipei`  |
-| `googleMapsKey`      | Google 地圖金鑰，選填                         | 空白           |
-| `googleListPhotos`   | 清單是否顯示 Google 照片，有金鑰才有作用      | `true`         |
-| `language`、`region` | Google 地圖的語言和地區                       | `zh-TW`、`TW`  |
+| 設定                 | 說明                                                        | 預設值         |
+| -------------------- | ----------------------------------------------------------- | -------------- |
+| `title`              | 網頁標題                                                    | `我的口袋名單` |
+| `startPoints`        | 計算距離的出發點，第一個是預設；`[]` 會使用所有店家的中心點 | 台北車站       |
+| `categories`         | 大類與顏色                                                  | 十三個大類     |
+| `prices`             | 每人價格的級距                                              | 四個級距       |
+| `currency`           | 貨幣符號                                                    | `$`            |
+| `timeZone`           | 判斷「營業中」的時區                                        | `Asia/Taipei`  |
+| `googleMapsKey`      | Google 地圖金鑰，選填                                       | 空白           |
+| `googleListPhotos`   | 清單是否顯示 Google 照片，有金鑰才有作用                    | `true`         |
+| `syncUrl`            | 同步服務的網址，留空就不使用                                | 空白           |
+| `language`、`region` | Google 地圖的語言和地區                                     | `zh-TW`、`TW`  |
+
+要在網頁上標記去過、寫筆記，以及直接新增和刪除店家，請看 [Cloudflare 同步](docs/sync.md)。
 
 要使用 Google 地圖，請先看完 [Google 地圖設定](docs/google-maps.md)。沒有限制用途和用量的金鑰可能會被盜用，並產生費用。
 
@@ -180,22 +187,23 @@ JavaScript、CSS、HTML 和 Markdown 使用 Prettier，Python 使用 Ruff。`pla
 
 ## 專案結構
 
-| 路徑                                 | 用途                           |
-| ------------------------------------ | ------------------------------ |
-| `config.js`                          | 網頁設定                       |
-| `places.json`                        | 店家資料                       |
-| `index.html`、`app.js`、`style.css`  | 網頁本體                       |
-| `privacy.html`                       | 隱私與資料來源說明             |
-| `AGENTS.md`、`CLAUDE.md`             | AI Agent 的工作規範            |
-| `tools/`                             | 讀取連結、新增和檢查店家的工具 |
-| `docs/`                              | 詳細說明                       |
-| `*.en.md`                            | 英文版文件                     |
-| `vendor/`                            | 內附的 Leaflet 地圖套件        |
-| `package.json`、`ruff.toml` 等設定檔 | 開發用的排版工具設定           |
+| 路徑                                 | 用途                              |
+| ------------------------------------ | --------------------------------- |
+| `config.js`                          | 網頁設定                          |
+| `places.json`                        | 店家資料                          |
+| `index.html`、`app.js`、`style.css`  | 網頁本體                          |
+| `privacy.html`                       | 隱私與資料來源說明                |
+| `AGENTS.md`、`CLAUDE.md`             | AI Agent 的工作規範               |
+| `tools/`                             | 讀取連結、新增和檢查店家的工具    |
+| `docs/`                              | 詳細說明                          |
+| `worker/`                            | 選用的同步服務，部署在 Cloudflare |
+| `*.en.md`                            | 英文版文件                        |
+| `vendor/`                            | 內附的 Leaflet 地圖套件           |
+| `package.json`、`ruff.toml` 等設定檔 | 開發用的排版工具設定              |
 
 ## 已知限制
 
-- 網頁本身不會自動同步 Google 地圖清單。清單有新店時，要再把連結交給 Agent，或請 Agent 設定排程。
+- 沒有設定 [Cloudflare 同步](docs/sync.md)時，網頁不會自動檢查 Google 地圖清單。清單有新店時，要再把連結交給 Agent，或請 Agent 設定排程。
 - 從 Google 清單移除的店，不會從網頁自動刪除。
 - 讀取清單使用 Google 地圖網頁的內部網址，沒有正式文件，Google 改版後可能會失效。
 - 營業時間和價格可能過時，出發前請再確認。

@@ -75,7 +75,7 @@ Set up a schedule to sync my list
 ### Option 2: Use the page's edit mode
 
 1. Add `?edit` to the end of the address, for example `https://<account>.github.io/<repository>/?edit`.
-2. Click "新增店家" (Add place), paste the full Google Maps address, and fill in the other fields.
+2. Click "新增店家" (Add place), paste the full Google Maps address, and click "儲存" (Save). Add the category, price, and hours later with "編輯" (Edit) on the place.
 3. Click "下載 places.json" (Download places.json).
 4. Click "上傳到 GitHub" (Upload to GitHub), drop in the file, then click "Commit changes".
 
@@ -85,7 +85,11 @@ Notes:
 - Changes stay in your browser until you upload them.
 - Other people can open `?edit`, but they cannot change your page without access to your GitHub repository.
 
-### Option 3: Edit the file directly
+### Option 3: Sign in and add it on the page
+
+After setting up [Cloudflare sync](docs/sync.en.md), you can sign in, paste the link of a place, or import new places from your Google Maps list. There is no file to download and nothing to push to GitHub. This also works on a phone.
+
+### Option 4: Edit the file directly
 
 Edit `places.json`. See [Place data format](docs/data-format.en.md).
 
@@ -132,17 +136,20 @@ Categories are in `categories` in `config.js`, written as `name: 'color', // des
 
 All settings are in `config.js`.
 
-| Setting              | Description                                                       | Default             |
-| -------------------- | ----------------------------------------------------------------- | ------------------- |
-| `title`              | Page title                                                        | `我的口袋名單`      |
-| `startPoints`        | Starting points for distances; `[]` uses the center of all places | Taipei Main Station |
-| `categories`         | Categories and their colors                                       | Thirteen categories |
-| `prices`             | Price ranges per person                                           | Four ranges         |
-| `currency`           | Currency symbol                                                   | `$`                 |
-| `timeZone`           | Time zone used to tell whether a place is open                    | `Asia/Taipei`       |
-| `googleMapsKey`      | Google Maps API key, optional                                     | Empty               |
-| `googleListPhotos`   | Whether the list shows Google photos; only applies with a key     | `true`              |
-| `language`, `region` | Language and region for Google Maps                               | `zh-TW`, `TW`       |
+| Setting              | Description                                                                                 | Default             |
+| -------------------- | ------------------------------------------------------------------------------------------- | ------------------- |
+| `title`              | Page title                                                                                  | `我的口袋名單`      |
+| `startPoints`        | Starting points for distances, the first is the default; `[]` uses the center of all places | Taipei Main Station |
+| `categories`         | Categories and their colors                                                                 | Thirteen categories |
+| `prices`             | Price ranges per person                                                                     | Four ranges         |
+| `currency`           | Currency symbol                                                                             | `$`                 |
+| `timeZone`           | Time zone used to tell whether a place is open                                              | `Asia/Taipei`       |
+| `googleMapsKey`      | Google Maps API key, optional                                                               | Empty               |
+| `googleListPhotos`   | Whether the list shows Google photos; only applies with a key                               | `true`              |
+| `syncUrl`            | Address of the sync service; empty turns it off                                             | empty               |
+| `language`, `region` | Language and region for Google Maps                                                         | `zh-TW`, `TW`       |
+
+To mark places as visited, write notes, and add and delete places on the page, see [Cloudflare sync](docs/sync.en.md).
 
 Before using Google Maps, read [Google Maps setup](docs/google-maps.en.md). A key without usage and referrer limits can be abused and cost you money.
 
@@ -191,13 +198,14 @@ Prettier formats JavaScript, CSS, HTML, and Markdown. Ruff formats Python. `plac
 | `AGENTS.md`, `CLAUDE.md`                            | Rules for AI agents, with an English translation in [`AGENTS.en.md`](AGENTS.en.md) |
 | `tools/`                                            | Tools that read links and add and check places                                     |
 | `docs/`                                             | Detailed documentation                                                             |
+| `worker/`                                           | Optional sync service that runs on Cloudflare                                      |
 | `*.en.md`                                           | English documentation                                                              |
 | `vendor/`                                           | Bundled copy of the Leaflet map library                                            |
 | `package.json`, `ruff.toml`, and other config files | Formatter settings for development                                                 |
 
 ## Known limitations
 
-- The page does not sync Google Maps lists by itself. When a list has new places, give the agent the link again or ask it to set up a schedule.
+- Without [Cloudflare sync](docs/sync.en.md), the page does not check Google Maps lists by itself. When a list has new places, give the agent the link again or ask it to set up a schedule.
 - Places removed from a Google list are not removed from the page.
 - Lists are read through an internal Google Maps address that has no official documentation. It may stop working if Google changes it.
 - Opening hours and prices can be out of date. Check before you go.

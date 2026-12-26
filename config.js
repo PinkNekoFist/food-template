@@ -3,7 +3,7 @@ window.CONFIG = {
   title: '我的口袋名單',
 
   // Starting points for distances. To copy coordinates, right-click a spot in Google Maps.
-  // Set this to [] to use the center of all places.
+  // The first one is the default. Set this to [] to use the center of all places.
   startPoints: [{ name: '台北車站', lat: 25.0478, lng: 121.517 }],
 
   // Categories and their colors. The comment after each one says what belongs there; agents follow it when sorting.
@@ -39,4 +39,9 @@ window.CONFIG = {
   googleListPhotos: true, // show Google photos in the list; false saves most of the quota
   language: 'zh-TW',
   region: 'TW',
+
+  // Optional. The address of your Cloudflare Worker, for visited marks, notes, friends who sign in
+  // and adding places on the page.
+  // See docs/sync.en.md. Leave it empty to turn these off.
+  syncUrl: '',
 };

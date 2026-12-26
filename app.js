@@ -11,6 +11,7 @@ const CFG = {
   startPoints: [],
   googleMapsKey: '',
   googleListPhotos: true,
+  syncUrl: '',
   ...window.CONFIG,
 };
 const $ = (i) => document.getElementById(i);
@@ -40,26 +41,49 @@ const store = {
   },
 };
 const EDIT = new URLSearchParams(location.search).has('edit');
+// Optional Cloudflare Worker, see docs/sync.en.md
+const SYNC = String(CFG.syncUrl || '')
+  .trim()
+  .replace(/\/+$/, '');
 const data = { places: [] };
-let loadError = '',
+let cloud = false, // the places are kept in Cloudflare instead of places.json
+  loadError = '',
   drafted = false,
   merged = false,
   draft = null;
-try {
-  const res = await fetch('places.json', { cache: 'no-cache' });
-  if (!res.ok) throw Error('讀不到 places.json');
-  let j;
+if (SYNC) {
+  // Start with the list seen last time, which sync() brings up to date. Without one, wait for the server.
   try {
-    j = JSON.parse(await res.text());
-  } catch (e) {
-    throw Error('places.json 格式有錯：' + e.message);
-  }
-  data.places = Array.isArray(j) ? j : j.places;
-  if (!Array.isArray(data.places)) throw Error('places.json 裡找不到店家清單');
-} catch (e) {
-  data.places = [];
-  loadError = e.message;
+    data.places = JSON.parse(store.get('list'));
+    cloud = Array.isArray(data.places);
+  } catch (e) {}
+  if (!cloud)
+    try {
+      const res = await fetch(SYNC + '/places', { signal: AbortSignal.timeout(8000) }),
+        d = await res.json();
+      if (d.ready && Array.isArray(d.places)) {
+        data.places = d.places;
+        cloud = true;
+      }
+      if (Array.isArray(d.hidden)) store.set('gone', JSON.stringify(d.hidden));
+    } catch (e) {}
 }
+if (!cloud)
+  try {
+    const res = await fetch('places.json', { cache: 'no-cache' });
+    if (!res.ok) throw Error('讀不到 places.json');
+    let j;
+    try {
+      j = JSON.parse(await res.text());
+    } catch (e) {
+      throw Error('places.json 格式有錯：' + e.message);
+    }
+    data.places = Array.isArray(j) ? j : j.places;
+    if (!Array.isArray(data.places)) throw Error('places.json 裡找不到店家清單');
+  } catch (e) {
+    data.places = [];
+    loadError = e.message;
+  }
 const hash = (s) => {
   let h = 5381;
   for (const c of s) h = (Math.imul(h, 33) ^ c.codePointAt(0)) >>> 0;
@@ -98,7 +122,7 @@ const tidy = (a) => {
   });
 };
 const published = tidy(data.places);
-if (EDIT) {
+if (EDIT && !cloud) {
   try {
     const d = JSON.parse(store.get('draft'));
     draft = Array.isArray(d) ? { base: {}, places: d } : d;
@@ -116,25 +140,49 @@ let city = '',
   armed = false;
 
 $('root').innerHTML =
-  `<header><div class="top"><h1></h1><div class="tools"><button type="button" class="quiet" id="mode"></button><button type="button" id="add" hidden>新增店家</button></div></div>
+  `<header><div class="top"><h1></h1><div class="tools"><button type="button" class="quiet" id="owner" hidden></button><button type="button" class="quiet" id="mode"></button><button type="button" id="add" hidden>新增店家</button></div></div>
 <input id="q" type="search" placeholder="搜尋店名、標籤或備註" aria-label="搜尋">
 <div class="chips" id="cats" role="group" aria-label="大類"></div><div class="chips" id="tags" role="group" aria-label="細項"></div><div class="chips" id="state" role="group" aria-label="營業狀態與每人價格"></div><div class="chips" id="cities" role="group" aria-label="地區"></div></header>
 <main><div id="editbar" hidden><strong id="editmsg" role="status"></strong><div class="tools"><button type="button" id="dl">下載 places.json</button><a id="up" target="_blank" rel="noopener" hidden>上傳到 GitHub</a><button type="button" class="quiet" id="drop">放棄修改</button></div></div><div class="from"><label>出發點<select id="from"></select></label><button type="button" class="quiet" id="gps">用我的位置</button><small id="gpsmsg" role="status">也可以直接點地圖上的位置</small></div>
 <p id="gnote" role="status"></p><div id="map" role="group" aria-label="店家地圖"></div><div id="sel" aria-live="polite"></div>
 <div class="bar"><strong id="count" aria-live="polite"></strong><div class="tools"><button type="button" class="quiet" id="near" aria-pressed="false">由近到遠</button><button class="quiet" id="clear">清除篩選</button></div></div><div id="list"></div></main><footer><a href="privacy.html">隱私與資料來源</a></footer>
+<div id="toast" role="status" hidden><span></span><button type="button" hidden>復原</button></div>
 <dialog id="dlg" aria-labelledby="dt"><form id="form" novalidate><h2 id="dt"></h2>
-<label>Google 地圖連結<small>在電腦上打開店家，複製網址列的完整網址貼上，店名和位置會自動填好。</small><input id="f-url" type="url" placeholder="https://www.google.com/maps/place/…" autocomplete="off"></label><small id="urlmsg" role="status"></small>
-<label>店名<input id="f-name" autocomplete="off"></label>
-<label>座標（顯示在地圖上用）<small>在 Google 地圖長按店家位置，複製出現的兩個數字貼上。</small><input id="f-pos" placeholder="例如：22.9971, 120.2133" autocomplete="off"></label>
-<label>地區<input id="f-city" list="cl" placeholder="例如：台南" autocomplete="off"></label><datalist id="cl"></datalist>
-<label>大類（可選多個，第一個是主要的）<input id="f-cats" placeholder="例如：甜點咖啡" autocomplete="off"></label><div class="chips" id="cpick"></div>
-<label>細項（用逗號隔開，可以自創）<input id="f-tags" placeholder="例如：甜點, 咖啡" autocomplete="off"></label><div class="chips" id="pick"></div>
+<div class="ways" id="ways" hidden role="group" aria-label="新增方式"><button type="button" data-way="web" aria-pressed="true">在網頁加入</button><button type="button" data-way="list" aria-pressed="false">從清單匯入</button></div>
+<label>Google 地圖連結<small>貼上店家的連結，店名和位置會自動填好。</small><input id="f-url" type="url" placeholder="https://www.google.com/maps/place/…" autocomplete="off"></label><small id="urlmsg" role="status"></small>
+<div id="basics"><label>店名<input id="f-name" autocomplete="off"></label>
+<label>座標（顯示在地圖上用）<small>在 Google 地圖長按店家位置，複製出現的兩個數字貼上。</small><input id="f-pos" placeholder="例如：22.9971, 120.2133" autocomplete="off"></label></div>
+<div id="catbox"><p id="sugmsg" role="status" hidden></p><label id="catlabel">大類（可選多個，第一個是主要的）<input id="f-cats" placeholder="例如：甜點咖啡" autocomplete="off"></label><div class="chips" id="cpick"></div><div id="tagbox"><label>細項（用逗號隔開，可以自創）<input id="f-tags" placeholder="例如：甜點, 咖啡" autocomplete="off"></label><div class="chips" id="pick"></div></div></div>
+<div id="more"><label>地區<input id="f-city" list="cl" placeholder="例如：台南" autocomplete="off"></label><datalist id="cl"></datalist>
 <label>每人價格<select id="f-price"><option value="">不確定</option></select></label>
 <label>營業時間<small>一行一種，例如：二-五 11:00-14:00 17:00-21:00。沒寫到的日子算公休，整格留空代表不確定。</small><textarea id="f-hours" rows="4"></textarea></label>
 <label>照片<small>選一張，或在這個視窗直接貼上圖片。請用自己拍的，或有取得同意的照片。</small><input id="f-photo" type="file" accept="image/*"></label>
 <img id="prev" alt="照片預覽" hidden><button type="button" class="quiet" id="nophoto" hidden>移除照片</button>
-<label>備註<textarea id="f-note" rows="2"></textarea></label><p id="msg" role="alert"></p>
+<label>備註<textarea id="f-note" rows="2"></textarea></label></div><p id="msg" role="alert"></p>
 <div class="row"><button id="save">儲存</button><button type="button" class="quiet" id="cancel">取消</button><button type="button" class="quiet" id="del">刪除</button></div></form></dialog>
+<dialog id="keydlg" aria-labelledby="keyt"><form novalidate><h2 id="keyt">登入</h2><p>登入後可以標記去過、評價和寫筆記，也看得到其他人寫的。密碼請向名單主人拿。</p>
+<input type="text" name="username" autocomplete="username" value="me" hidden><label>同步密碼<input id="keyin" type="password" autocomplete="current-password"></label><p id="keymsg" role="alert"></p>
+<div class="row"><button>登入</button><button type="button" class="quiet" data-close>取消</button></div></form></dialog>
+<dialog id="listdlg" aria-labelledby="lt"><h2 id="lt">新增店家</h2>
+<div class="ways" role="group" aria-label="新增方式"><button type="button" data-way="web" aria-pressed="false">在網頁加入</button><button type="button" data-way="list" aria-pressed="true">從清單匯入</button></div>
+<form id="watch" novalidate><p>找出清單裡的新店，你確認後才會加入。從清單移除的店不會自動刪除，會標出來讓你決定。</p>
+<label>清單連結<small>清單要設成「知道連結的人都能看」。</small><input id="listurl" type="url" placeholder="https://maps.app.goo.gl/…" autocomplete="off"></label>
+<label class="check"><input id="listauto" type="checkbox">每天自動檢查</label>
+<div class="row"><button type="button" id="listnow">現在檢查</button><button class="quiet">儲存設定</button></div><p id="liststate" role="status"></p>
+<div id="found" hidden><label class="check"><input id="foundall" type="checkbox">全選</label><ul id="foundlist"></ul>
+<div class="row"><button type="button" id="foundadd"></button><button type="button" class="quiet" id="foundskip">略過，不再列出</button><button type="button" class="quiet" id="foundstop" hidden>停止分類</button></div><p>先由 AI 建議分類，你確認後才會加入並公開。</p></div>
+<button type="button" class="quiet" id="unskip" hidden></button><button type="button" class="quiet" id="showleft" hidden></button></form>
+<p id="listmsg" role="alert"></p><div class="row"><button type="button" class="quiet" data-close>關閉</button></div></dialog>
+<dialog id="medlg" aria-labelledby="met"><h2 id="met">帳號</h2><p id="mename"></p>
+<div id="pals" hidden><form id="rename" novalidate><label>你的名字<small>朋友會看到這個名字。</small><input id="myname" maxlength="20" autocomplete="off"></label><button class="quiet">改名字</button></form>
+<h3>朋友</h3><p>朋友可以標記去過、評價和寫筆記，不能刪除店家。登入的人看得到彼此的紀錄。</p><ul id="pallist"></ul>
+<form id="addpal" novalidate><label>新增朋友<input id="palname" maxlength="20" placeholder="朋友的名字" autocomplete="off"></label><button>新增</button></form><div id="invite" aria-live="polite"></div>
+<div id="move" hidden><h3>店家資料</h3><p>店家資料還在 GitHub 的 places.json。搬到 Cloudflare 後，可以直接在網頁新增和修改，不用再推送。名單一樣會公開。</p><button type="button" class="quiet">搬到 Cloudflare</button></div></div>
+<p id="memsg" role="alert"></p><div class="row"><button type="button" class="quiet" data-close>關閉</button><button type="button" class="quiet" id="signout">登出</button></div></dialog>
+<dialog id="notedlg" aria-labelledby="notet"><form novalidate><h2 id="notet"></h2>
+<label>我的筆記<small>登入的人都看得到。</small><textarea id="notein" rows="5" maxlength="2000"></textarea></label>
+<div class="shots" id="noteshots"></div><label>加照片<small>最多 6 張，也可以直接貼上。登入的人都看得到。</small><input id="notefile" type="file" accept="image/*" multiple></label><p id="notemsg" role="alert"></p>
+<div class="row"><button>儲存</button><button type="button" class="quiet" data-close>取消</button></div></form></dialog>
 <dialog id="big" aria-label="店家照片"><img alt=""><button type="button">關閉</button></dialog>`;
 document.querySelector('h1').textContent = document.title = CFG.title;
 // Theme: follow the system until the user switches, then remember the choice on this device.
@@ -144,7 +192,10 @@ const root = document.documentElement,
     return m ? m === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   };
 const label = () => {
-  $('mode').textContent = dark() ? '切換淺色' : '切換深色';
+  // The text variation selector keeps phones from drawing a color emoji.
+  $('mode').textContent = dark() ? '☀\ufe0e' : '☾\ufe0e';
+  $('mode').title = dark() ? '切換淺色' : '切換深色';
+  $('mode').setAttribute('aria-label', $('mode').title);
 };
 {
   const m = store.get('mode');
@@ -200,6 +251,8 @@ const localNow = () => {
 };
 function status(p) {
   if (!p.hours) return null;
+  if (p.hours.every((x) => spans(x).some(([a, b]) => b - a === 1440)))
+    return { open: true, text: '24 小時營業' };
   const [d, m] = localNow();
   for (const [day, t] of [
     [d, m],
@@ -273,6 +326,24 @@ function showHours(h) {
     .map(([d, t]) => (d.length > 1 ? d[0] + '-' + d[d.length - 1] : d[0]) + ' ' + (t || '休息'))
     .join('\n');
 }
+// Opening hours on the card, like Google Maps: the current status, which opens to one row per day starting today.
+function hoursBox(p, st) {
+  if (!st) return '<p class="saved">營業時間不明</p>';
+  const [today] = localNow(),
+    times = (x) =>
+      spans(x)
+        .map(([a, b, t]) => (b - a === 1440 ? '24 小時營業' : t.join('–')))
+        .join('\n') || '休息';
+  return `<details class="hours saved"><summary><span class="${st.open ? 'open' : ''}">${esc(st.text)}</span></summary><table><caption>營業時間</caption>${[
+    0, 1, 2, 3, 4, 5, 6,
+  ]
+    .map((i) => (today + i) % 7)
+    .map(
+      (d, i) =>
+        `<tr${i ? '' : ' class="today"'}><th scope="row">星期${D[d]}</th><td>${esc(times(p.hours[d]))}</td></tr>`,
+    )
+    .join('')}</table></details>`;
+}
 
 // Location and distance
 const hasPos = (p) => Number.isFinite(p.lat) && Number.isFinite(p.lng);
@@ -301,12 +372,19 @@ function readUrl(u) {
   try {
     t = decodeURIComponent(u.replace(/\+/g, ' '));
   } catch (e) {}
-  const f = [...t.matchAll(/!1s(0x[0-9a-f]{1,16}):(0x[0-9a-f]{1,16})/gi)].pop(),
-    n = t.match(/\/maps\/place\/([^/@]+)\//);
+  // Links shared from a phone can have the name and address in "q" and the ID in "ftid".
+  const f = [...t.matchAll(/(?:!1s|[?&]ftid=)(0x[0-9a-f]{1,16}):(0x[0-9a-f]{1,16})/gi)].pop(),
+    n = t.match(/\/maps\/place\/([^/@]+)\//),
+    q = !n && f && u.match(/[?&]q=([^&]+)/);
+  let words = '';
+  try {
+    words = q ? decodeURIComponent(q[1].replace(/\+/g, ' ')).trim() : '';
+  } catch (e) {}
   return {
-    name: n && !/^-?[\d.]+,/.test(n[1]) ? n[1].trim() : '',
+    name: n && !/^-?[\d.]+,/.test(n[1]) ? n[1].trim() : words,
+    check: !!words, // may also contain the address
     pos: urlPos(t),
-    id: f ? BigInt(f[2]).toString() : '',
+    id: f ? BigInt(f[2]).toString() : t.match(/[?&]cid=(\d{1,20})(?!\d)/)?.[1] || '',
     placeId: f ? placeId(f[1], f[2]) : '',
   };
 }
@@ -325,7 +403,7 @@ if (!Object.keys(SPOTS).length) {
     : { lat: 25.0478, lng: 121.517 };
 }
 let from = { name: Object.keys(SPOTS)[0], ...Object.values(SPOTS)[0] },
-  near = false,
+  near = true,
   picked = '',
   fitKey = null,
   shown = [];
@@ -381,7 +459,7 @@ function mapFit(P) {
 function mapSync() {
   if (!map?.box) return;
   const k = JSON.stringify([
-    shown.map((p) => p.id + p.name + p.lat + p.lng + p.cats[0]),
+    shown.map((p) => p.id + p.name + p.lat + p.lng + p.cats[0] + mine(p).visited),
     picked,
     from,
   ]);
@@ -425,12 +503,12 @@ function mapFill() {
   for (const p of [...P.filter((p) => p.id === picked), ...P.filter((p) => p.id !== picked)]) {
     const on = p.id === picked,
       n = [...p.name],
-      dot = mk('button', 'gd' + (on ? ' on' : '')),
+      dot = mk('button', 'gd' + (on ? ' on' : '') + (mine(p).visited ? ' been' : '')),
       lab = mk('div', 'gl', n.length > 10 ? n.slice(0, 9).join('') + '…' : p.name);
     dot.type = 'button';
     dot.setAttribute('style', color(p.cats[0]));
-    dot.title = p.name;
-    dot.setAttribute('aria-label', p.name);
+    dot.title = p.name + (mine(p).visited ? '（去過）' : '');
+    dot.setAttribute('aria-label', dot.title);
     dot.dataset.gid = lab.dataset.gid = p.id;
     map.guard?.(dot);
     map.guard?.(lab);
@@ -768,6 +846,8 @@ function gload(id) {
   d.setAttribute('orientation', 'vertical');
   q.setAttribute('place', byId(id).placeId);
   d.append(q, document.createElement('gmp-place-media'));
+  // Without saved hours, let Google show whether the place is open. This is the same request, so it costs nothing more.
+  if (!byId(id).hours) d.append(document.createElement('gmp-place-open-now-status'));
   d.style.colorScheme = dark() ? 'dark' : 'light';
   c.append(d);
   gthumb.set(id, c);
@@ -842,18 +922,23 @@ function fit() {
 function drawSel() {
   const p = shown.find((x) => x.id === picked);
   if (!p) {
-    picked = '';
+    picked = sure = '';
     $('sel').innerHTML = '';
     return;
   }
+  if (selId !== p.id) sure = '';
   const h = detail(p),
     old = $('sel').querySelector('.scrolls'),
     same = old && selId === p.id;
   if (same && h === selHtml) return;
-  const y = same ? old.scrollTop : 0;
+  const y = same ? old.scrollTop : 0,
+    wasOpen = !!(same && $('sel').querySelector('.hours')?.open);
   selId = p.id;
   selHtml = h;
   $('sel').innerHTML = h;
+  const hours = $('sel').querySelector('.hours');
+  if (hours) hours.open = wasOpen;
+  loadShots($('sel'));
   gcard(p);
   if (y) $('sel').querySelector('.scrolls').scrollTop = y;
 }
@@ -928,7 +1013,7 @@ const split = (s) =>
   );
 const count = (k) => {
   const m = new Map();
-  data.places.forEach((p) =>
+  pool().forEach((p) =>
     []
       .concat(p[k])
       .filter(Boolean)
@@ -951,28 +1036,32 @@ function setPhoto(x) {
   if (photo) $('prev').src = photo;
   else $('prev').removeAttribute('src');
 }
+async function shrink(file, size, quality) {
+  const b = await createImageBitmap(file),
+    k = Math.min(1, size / Math.max(b.width, b.height)),
+    c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(b.width * k));
+  c.height = Math.max(1, Math.round(b.height * k));
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(b, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', quality);
+}
 async function take(file) {
   if (!file) return;
   const j = ++job;
   $('msg').textContent = '處理照片中…';
   try {
-    const b = await createImageBitmap(file),
-      k = Math.min(1, 640 / Math.max(b.width, b.height)),
-      c = document.createElement('canvas');
-    c.width = Math.max(1, Math.round(b.width * k));
-    c.height = Math.max(1, Math.round(b.height * k));
-    const g = c.getContext('2d');
-    g.fillStyle = '#fff';
-    g.fillRect(0, 0, c.width, c.height);
-    g.drawImage(b, 0, 0, c.width, c.height);
+    const small = await shrink(file, 640, 0.72);
     if (j !== job) return;
-    setPhoto(c.toDataURL('image/jpeg', 0.72));
+    setPhoto(small);
     $('msg').textContent = '';
   } catch (e) {
     if (j === job) $('msg').textContent = '這張照片讀不出來，請改用 JPG 或 PNG。';
   }
 }
-// Each place has categories (cats) and tags. A tag belongs to the category it appears with most often.
+// Each place has categories (cats) and tags. A category offers every tag its places use, so a tag can appear under several.
 const clean = (p) => {
   const o = {};
   for (const k of [
@@ -994,6 +1083,7 @@ const clean = (p) => {
     'reviews',
     'rated',
     'photo',
+    'source',
   ])
     if (p[k] !== undefined && p[k] !== null && p[k] !== '') o[k] = p[k];
   return o;
@@ -1034,17 +1124,14 @@ function saveDraft(places) {
   return store.set('draft', JSON.stringify({ base: marks0, places: places.map(clean) }));
 }
 function subs(cs) {
-  const m = new Map();
-  data.places.forEach((p) =>
-    p.tags.forEach((t) => {
-      const x = m.get(t) || new Map();
-      p.cats.forEach((c) => x.set(c, (x.get(c) || 0) + 1));
-      m.set(t, x);
-    }),
+  const used = new Set(
+    pool()
+      .filter((p) => p.cats.some((c) => cs.includes(c)))
+      .flatMap((p) => p.tags),
   );
   return count('tags')
     .map((x) => x[0])
-    .filter((t) => cs.includes([...m.get(t)].sort((a, b) => b[1] - a[1])[0][0]));
+    .filter((t) => used.has(t));
 }
 const COLOR = CFG.categories,
   HUES = [
@@ -1065,7 +1152,7 @@ const COLOR = CFG.categories,
 const color = (c) =>
   `--c:var(--${HUES.includes(COLOR[c]) ? COLOR[c] : HUES[[...c].reduce((a, x) => a + x.codePointAt(0), 0) % HUES.length]})`;
 const card = (p, st = status(p)) =>
-  `<article data-card="${esc(p.id)}">${okPhoto(p.photo) ? `<button type="button" class="pic" data-pic="${esc(p.id)}" aria-label="放大 ${esc(p.name)} 的照片"><img src="${p.photo}" alt="" loading="lazy"></button>` : `<div class="pic" style="${color(p.cats[0])}" aria-hidden="true">${esc((p.tags[0] || '店家').slice(0, 4)).replace(/^(..)(.+)$/, '$1<br>$2')}</div>`}<div><h3><button type="button" aria-haspopup="true">${esc(p.name)}</button></h3><p>${esc([p.city, ...p.tags].filter(Boolean).join('・'))}${hasPos(p) ? `・<span class="dist">直線 ${far(p)}</span>` : ''}</p><p>${st ? `<span class="${st.open ? 'open' : ''}">${esc(st.text)}</span>` : '營業時間不明'}${p.price ? '・每人約 ' + esc(money(p.price)) : ''}</p>${rated(p) ? `<p>★ ${p.rate.toFixed(1)}（${esc(num(p.reviews || 0))}）</p>` : ''}${p.note ? `<p>${esc(p.note)}</p>` : ''}<div class="act">${/^https:\/\//.test(p.url) ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">Google 地圖</a>` : ''}${route(p)}${EDIT ? `<button type="button" data-id="${esc(p.id)}" aria-label="編輯 ${esc(p.name)}">編輯</button>` : ''}</div></div></article>`;
+  `<article data-card="${esc(p.id)}">${okPhoto(p.photo) ? `<button type="button" class="pic" data-pic="${esc(p.id)}" aria-label="放大 ${esc(p.name)} 的照片"><img src="${p.photo}" alt="" loading="lazy"></button>` : `<div class="pic" style="${color(p.cats[0])}" aria-hidden="true">${esc((p.tags[0] || '店家').slice(0, 4)).replace(/^(..)(.+)$/, '$1<br>$2')}</div>`}<div><h3><button type="button" aria-haspopup="true">${esc(p.name)}</button></h3><p>${esc([p.city, ...p.tags].filter(Boolean).join('・'))}${hasPos(p) ? `・<span class="dist">直線 ${far(p)}</span>` : ''}</p><p>${st ? `<span class="${st.open ? 'open' : ''}">${esc(st.text)}</span>${p.price ? '・' : ''}` : `<span class="nohours">營業時間不明${p.price ? '・' : ''}</span>`}${p.price ? '每人約 ' + esc(money(p.price)) : ''}</p>${rated(p) ? `<p>★ ${p.rate.toFixed(1)}（${esc(num(p.reviews || 0))}）</p>` : ''}${p.note ? `<p>${esc(p.note)}</p>` : ''}${brief(p)}<div class="act">${/^https:\/\//.test(p.url) ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">Google 地圖</a>` : ''}${route(p)}${EDIT && canEdit() ? `<button type="button" data-id="${esc(p.id)}" aria-label="編輯 ${esc(p.name)}">編輯</button>` : ''}</div></div></article>`;
 const num = (n) => Number(n).toLocaleString('en-US'),
   rated = (p) => Number.isFinite(p.rate) && p.rate > 0;
 // Detail card for the selected dot, laid out like Google Maps. Rating, address, and phone are stored values, not live ones.
@@ -1079,16 +1166,946 @@ const turnBar = (p) => {
 function detail(p) {
   const st = status(p),
     link = /^https:\/\//.test(p.url),
+    openLink = link
+      ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">在 Google Maps 中開啟</a>`
+      : '',
+    editLink =
+      !EDIT && canEdit()
+        ? `<button type="button" data-id="${esc(p.id)}">編輯店家資料</button>`
+        : '',
     row = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : '');
   return `<section aria-label="${esc(p.name)}"><button type="button" id="shut" aria-label="關閉 ${esc(p.name)} 的資料">×</button><div class="scrolls">${okPhoto(p.photo) ? `<button type="button" class="hero" data-pic="${esc(p.id)}" aria-label="放大 ${esc(p.name)} 的照片"><img src="${p.photo}" alt=""></button>` : `<div class="hero none" style="${color(p.cats[0])}" aria-hidden="true">${esc(p.tags[0] || '店家')}</div>`}
 <div class="info"><h3>${esc(p.name)}</h3><p class="saved">${rated(p) ? `${p.rate.toFixed(1)}<span class="stars" style="--r:${Math.min(5, p.rate)}" aria-hidden="true">★★★★★</span>(${esc(num(p.reviews || 0))})` : '沒有評分'}${p.price ? '・' + esc(money(p.price)) : ''}</p>
-<p>${esc([...p.tags, ...p.cats.filter((c) => c !== NONE && !p.tags.includes(c))].join('・'))}</p><p><span class="saved">${st ? `<span class="${st.open ? 'open' : ''}">${esc(st.text)}</span>` : '營業時間不明'}${hasPos(p) ? '・' : ''}</span>${hasPos(p) ? `<span class="dist">直線 ${far(p)}</span>` : ''}</p>
-${p.note ? `<p class="note">備註：${esc(p.note)}</p>` : ''}<div class="go">${link ? `<a class="main" href="${esc(p.url)}" target="_blank" rel="noopener">看照片、菜單和評論</a>` : ''}${route(p)}${EDIT ? `<button type="button" data-id="${esc(p.id)}">${p.photo ? '編輯' : '編輯／加照片'}</button>` : ''}</div>
-<div id="google"></div><dl class="saved">${row('地址', esc(p.addr || ''))}${row('電話', p.tel ? `<a href="tel:${esc(String(p.tel).replace(/[^\d+]/g, ''))}">${esc(p.tel)}</a>` : '')}${row('營業時間', esc(showHours(p.hours)))}</dl>${rated(p) ? `<small class="saved">名單主人的評分${p.rated ? '，' + esc(p.rated.replace(/-/g, '/')) : ''}</small>` : ''}</div></div>${turnBar(p)}</section>`;
+<p>${esc([...p.tags, ...p.cats.filter((c) => c !== NONE && !p.tags.includes(c))].join('・'))}</p>${hoursBox(p, st)}${hasPos(p) ? `<p><span class="dist">直線 ${far(p)}</span></p>` : ''}
+${p.note ? `<p class="note">備註：${esc(p.note)}</p>` : ''}${talk(p)}<div class="go">${markBar(p)}${route(p)}${EDIT && canEdit() ? `<button type="button" data-id="${esc(p.id)}">${p.photo ? '編輯' : '編輯／加照片'}</button>` : ''}${rateBar(p)}</div>${openLink || editLink ? `<p class="gopen">${openLink}${editLink}</p>` : ''}
+<div id="google"></div><dl class="saved">${row('地址', esc(p.addr || ''))}${row('電話', p.tel ? `<a href="tel:${esc(String(p.tel).replace(/[^\d+]/g, ''))}">${esc(p.tel)}</a>` : '')}</dl>${rated(p) ? `<small class="saved">名單主人的評分${p.rated ? '，' + esc(p.rated.replace(/-/g, '/')) : ''}</small>` : ''}${removeBar(p)}</div></div>${turnBar(p)}</section>`;
 }
+// ---- Visited marks, notes and deletions, kept in an optional Cloudflare Worker (docs/sync.en.md) ----
+// Everyone who is signed in sees all marks and notes and can change only their own. Only the owner deletes places.
+const BLANK = { visited: false, rating: 0, note: '', hidden: false, photos: [] };
+let key = (SYNC && store.get('key')) || '',
+  saved = new Map(), // what the server has confirmed
+  own = new Map(), // saved plus changes still being sent
+  gone = new Set(), // IDs of deleted places, known to every visitor
+  visited = '', // filter: '', 'yes', 'no' or 'good'
+  bin = false, // show the deleted places instead of the list
+  sure = '', // ID of the place whose delete button was pressed once
+  sending = 0,
+  version = 0, // goes up on every change, so an older reply cannot undo a newer change
+  synced = 0,
+  left = new Set(), // IDs of places that were taken out of the Google Maps list, known only to the owner
+  onlyLeft = false, // show only those
+  waiting = 0, // new places from the Google Maps list that the owner has not confirmed yet
+  queue = Promise.resolve();
+const NOBODY = { id: '', name: '', owner: false };
+let me = NOBODY,
+  users = [], // everyone who can sign in
+  others = new Map(), // place ID -> [{ name, visited, note, photos }] from other people
+  rest = []; // the same marks as the server sent them
+// Places in Cloudflare can be changed by the signed-in owner, places.json by anyone in edit mode (as a draft).
+const canEdit = () => (cloud ? me.owner : EDIT);
+const mine = (p) => own.get(p.id) || BLANK;
+const theirs = (p) => others.get(p.id) || [];
+// Leave out places that I ('1') or anyone ('2') rated down, or nothing ('0'). This changes only my own view.
+let hideBad = store.get('hidebad') || '1';
+const hiding = () => (hideBad === '2' && !others.size ? '1' : hideBad);
+const skipped = (p) =>
+  !bin &&
+  !onlyLeft &&
+  hiding() !== '0' &&
+  (mine(p).rating < 0 || (hiding() === '2' && theirs(p).some((m) => m.rating < 0)));
+const pool = () => data.places.filter((p) => gone.has(p.id) === bin && !skipped(p));
+const nameOf = (id) => byId(id)?.name || '這家店';
+function useSaved() {
+  own = new Map(saved);
+  gone = new Set([...own].filter(([, m]) => m.hidden).map(([id]) => id));
+}
+function readSaved(d) {
+  const read = (m) => ({
+    visited: !!m.visited,
+    rating: Math.sign(m.rating) || 0,
+    note: String(m.note || ''),
+    photos: texts(m.photos),
+    hidden: false,
+  });
+  if (!d?.me?.id) throw Error('bad reply');
+  me = d.me;
+  users = d.users;
+  waiting = d.waiting || 0;
+  left = new Set(d.left || []);
+  saved = new Map(d.marks.filter((m) => m.user === me.id).map((m) => [m.id, read(m)]));
+  for (const id of d.hidden) saved.set(id, { ...(saved.get(id) || BLANK), hidden: true });
+  rest = d.marks.filter((m) => m.user !== me.id);
+  others = new Map();
+  for (const m of rest) {
+    const name = users.find((u) => u.id === m.user)?.name;
+    if (name) others.set(m.id, [...(others.get(m.id) || []), { name, ...read(m) }]);
+  }
+  useSaved();
+}
+// Show the last known state at once, before the server answers.
+if (SYNC) {
+  try {
+    const old = JSON.parse(store.get(key ? 'own' : 'gone'));
+    if (key) readSaved(old);
+    else gone = new Set(old || []);
+  } catch (e) {}
+}
+const remember = () =>
+  store.set(
+    'own',
+    JSON.stringify({
+      me,
+      users,
+      hidden: [...saved].filter(([, m]) => m.hidden).map(([id]) => id),
+      marks: [
+        ...rest,
+        ...[...saved].map(([id, { visited, rating, note, photos }]) => ({
+          user: me.id,
+          id,
+          visited,
+          rating,
+          note,
+          photos,
+        })),
+      ],
+    }),
+  );
+const LOST = '同步密碼已經失效。內容會先留著，重新登入後再打開這則筆記，就能儲存。';
+const REFUSED = {
+  wrong_key: '同步密碼不對。',
+  owner_only: '只有名單主人可以這樣做。',
+  name_taken: '這個名字已經有人用了。',
+  too_many_photos: '照片已經滿了。',
+  too_many_friends: '朋友人數已經滿了。',
+  already_moved: '店家資料已經搬過了，請重新整理網頁。',
+  not_moved: '請先把店家資料搬到 Cloudflare。',
+  not_a_list: '這不是 Google 地圖清單的連結。',
+  link_not_found: '打不開這個連結，請確認有沒有貼完整。',
+  no_list: '請先貼上清單連結。',
+  list_unreadable:
+    '讀不到清單。請確認清單設成「知道連結的人都能看」；如果設定沒錯，可能是 Google 改版了。',
+  place_too_big: '照片太大，請換一張。',
+};
+async function api(path, k, body, method = body ? 'PUT' : 'GET') {
+  const headers = {};
+  if (k) headers.Authorization = 'Bearer ' + k;
+  if (body) headers['Content-Type'] = typeof body === 'string' ? 'text/plain' : 'application/json';
+  let r;
+  try {
+    r = await fetch(SYNC + path, {
+      method,
+      headers,
+      body: typeof body === 'object' ? JSON.stringify(body) : body,
+      signal: AbortSignal.timeout(
+        typeof body === 'string' || path.startsWith('/list') || path === '/suggest' ? 60000 : 15000,
+      ),
+    });
+  } catch (e) {
+    throw Error('連不上同步服務，請確認網路後再試一次。');
+  }
+  const reply = await r.json().catch(() => null);
+  if (!r.ok || reply === null)
+    throw Object.assign(Error(REFUSED[reply?.error] || '同步服務暫時不能用，請稍後再試。'), {
+      denied: r.status === 401,
+    });
+  return reply;
+}
+let toastTimer = 0;
+function toast(text, undo) {
+  const [t, b] = $('toast').children;
+  t.textContent = text;
+  b.hidden = !undo;
+  b.onclick = () => {
+    $('toast').hidden = true;
+    undo();
+  };
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($('toast').hidden = true), undo ? 8000 : 4000);
+}
+function setKey(k) {
+  key = k;
+  version++;
+  if (k) store.set('key', k);
+  else {
+    store.del('key');
+    store.del('own');
+    // Deleted places stay hidden after signing out; everything private goes away.
+    saved = new Map();
+    own = new Map();
+    others = new Map();
+    users = rest = [];
+    waiting = 0;
+    left = new Set();
+    me = NOBODY;
+    for (const d of ['medlg', 'listdlg']) if ($(d).open) $(d).close();
+    // A note that is being written stays open, and is offered again after signing in.
+    if ($('notedlg').open) {
+      pad.text = $('notein').value;
+      kept = pad;
+      $('notemsg').textContent = LOST;
+    }
+    shots.clear();
+    visited = '';
+    bin = false;
+    store.set('gone', JSON.stringify([...gone]));
+  }
+  ownerBar();
+}
+function ownerBar() {
+  $('owner').hidden = !SYNC;
+  $('owner').textContent = key ? '帳號' : '登入';
+  $('add').textContent = '新增店家' + (waiting && canEdit() ? `（${waiting}）` : '');
+  for (const b of document.querySelectorAll('[data-way=list]'))
+    b.textContent = '從清單匯入' + (waiting ? `（${waiting}）` : '');
+  $('add').title = waiting && canEdit() ? `Google 地圖清單有 ${waiting} 家新店等你確認` : '';
+}
+let again = false; // a reply was dropped because of a change here, so ask once more
+async function sync() {
+  if (!SYNC) return;
+  const v = version,
+    k = key;
+  synced = Date.now();
+  try {
+    const [list, marks] = await Promise.all([api('/places'), k ? api('/marks', k) : null]);
+    if (sending) return (again = true);
+    if (v !== version) return sync();
+    if (!Array.isArray(list.places) || !Array.isArray(list.hidden)) throw Error('bad reply');
+    if (list.ready) {
+      cloud = true;
+      drafted = merged = false;
+      useList(list.places);
+    } else if (cloud) {
+      // The database was replaced. Go back to places.json.
+      store.del('list');
+      return location.reload();
+    }
+    if (k) {
+      readSaved(marks);
+      remember();
+    } else {
+      gone = new Set(list.hidden.map(String));
+      store.set('gone', JSON.stringify(list.hidden));
+    }
+    draw();
+  } catch (e) {
+    if (v !== version || !k) return;
+    if (e.denied) {
+      setKey('');
+      draw();
+      toast('同步密碼已經失效，請重新登入。');
+    } else toast('連不上同步服務，先顯示上次的紀錄。');
+  }
+}
+// After the last change has been sent, show what the server has and fetch a reply that was dropped meanwhile.
+function settle() {
+  if (!sending) {
+    if (key) useSaved();
+    if (again) {
+      again = false;
+      sync();
+    }
+  }
+  draw();
+}
+// Show a change at once and send changes one by one. If one fails, go back to what the server has.
+async function save(id, patch) {
+  const k = key;
+  version++;
+  sending++;
+  own.set(id, { ...(own.get(id) || BLANK), ...patch });
+  if (patch.hidden === true) gone.add(id);
+  if (patch.hidden === false) gone.delete(id);
+  draw();
+  const sent = queue.then(() => api('/marks/' + encodeURIComponent(id), k, patch));
+  queue = sent.catch(() => {});
+  try {
+    await sent;
+    if (k === key) saved.set(id, { ...(saved.get(id) || BLANK), ...patch });
+  } catch (e) {
+    if (e.denied && k === key) setKey('');
+    throw e;
+  } finally {
+    sending--;
+    if (k && k === key) remember();
+    settle();
+  }
+}
+const saveOrTell = (id, patch) =>
+  save(id, patch).then(
+    () => true,
+    (e) => {
+      toast('「' + nameOf(id) + '」沒有存到。' + e.message);
+      return false;
+    },
+  );
+// Would I go again?
+const RATED = { 1: '頂', '-1': '拉' };
+// The same drawing is turned upside down for "no".
+const THUMB =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10.5v10H4.7A1.7 1.7 0 0 1 3 18.8v-6.6a1.7 1.7 0 0 1 1.7-1.7zM7 10.5l4.1-7.1c.2-.4.6-.6 1.1-.6a2.2 2.2 0 0 1 2.1 2.8l-1.1 3.9h5.3a2.4 2.4 0 0 1 2.3 3l-1.6 6.1a2.5 2.5 0 0 1-2.4 1.9H7z"/></svg>';
+const ONLY_GOOD = '值得再訪';
+const ONLY_LEFT = '已從清單移除';
+const HIDE_BAD = { 0: '隱藏我不推薦', 1: '隱藏我不推薦', 2: '隱藏有人不推薦' };
+const markButton = (p, act, text, more = '') =>
+  `<button type="button" data-mark="${act}" data-of="${esc(p.id)}"${more}>${text}</button>`;
+function markBar(p) {
+  if (!key) return '';
+  return gone.has(p.id)
+    ? markButton(p, 'restore', '復原到名單')
+    : markButton(p, 'visited', '去過', ` aria-pressed="${mine(p).visited}"`) +
+        markButton(p, 'note', '筆記');
+}
+function rateBar(p) {
+  if (!key || gone.has(p.id)) return '';
+  const thumb = (act, n) =>
+    markButton(
+      p,
+      act,
+      THUMB,
+      ` class="${act}" aria-pressed="${mine(p).rating === n}" aria-label="${RATED[n]}" title="${RATED[n]}"`,
+    );
+  return `<span class="rate" role="group" aria-label="評價">${thumb('good', 1)}${thumb('bad', -1)}</span>`;
+}
+// Deleting affects everyone. The button shows once a place was taken out of the Google Maps list, or in edit mode.
+const isLeft = (p) => left.has(p.id) && !gone.has(p.id);
+const removeBar = (p) =>
+  me.owner && !gone.has(p.id) && (EDIT || isLeft(p))
+    ? `<div class="remove">${isLeft(p) ? '<p>已從 Google 地圖清單移除</p>' : ''}<button type="button" class="quiet" data-mark="delete" data-of="${esc(p.id)}">${sure === p.id ? '確定刪除？' : isLeft(p) ? '刪除' : '從名單刪除'}</button></div>`
+    : '';
+// Photos in notes are not public, so they are fetched with the key and kept in memory only.
+const shots = new Map(),
+  MAX_SHOTS = 6;
+const shotBar = (photos) =>
+  photos.length
+    ? `<div class="shots">${photos
+        .map(
+          (id, i) =>
+            `<button type="button" data-shot="${esc(id)}" aria-label="放大筆記照片 ${i + 1}"><img alt=""></button>`,
+        )
+        .join('')}</div>`
+    : '';
+const matches = (m) => ({ yes: m.visited, no: !m.visited, good: m.rating > 0 })[visited];
+// Everyone's marks on one place, mine first. A rating already says the person has been there.
+const said = (p) =>
+  [{ ...mine(p), name: '我', self: true }, ...theirs(p)].filter(
+    (m) => m.visited || m.note || m.photos.length,
+  );
+const verdict = (m) =>
+  m.rating
+    ? `<span class="verdict ${m.rating > 0 ? 'yes' : 'no'}">${THUMB}${RATED[m.rating]}</span>`
+    : m.visited
+      ? '<span class="verdict">去過</span>'
+      : '';
+// On the card each person gets a block, like a comment. My own block is left out when the buttons already say it all.
+const talk = (p) => {
+  const all = said(p).filter((m) => !m.self || m.note || m.photos.length);
+  return all.length
+    ? `<ul class="talk" aria-label="筆記和評價">${all
+        .map(
+          (m) =>
+            `<li><p class="who"><strong>${esc(m.name)}</strong>${verdict(m)}</p>${m.note ? `<p class="own">${esc(m.note)}</p>` : ''}${shotBar(m.photos)}</li>`,
+        )
+        .join('')}</ul>`
+    : '';
+};
+// In the list each person gets one short line.
+const brief = (p) =>
+  said(p)
+    .map(
+      (m) =>
+        `<p class="brief"><strong>${esc(m.name)}</strong> ${verdict(m)} ${esc(m.note)}${m.photos.length ? `（照片 ${m.photos.length} 張）` : ''}</p>`,
+    )
+    .join('');
+async function getShot(id) {
+  if (!shots.has(id)) {
+    const k = key,
+      src = 'data:image/jpeg;base64,' + (await api('/photos/' + encodeURIComponent(id), k));
+    if (!okPhoto(src)) throw Error('bad photo');
+    if (k === key) shots.set(id, src);
+    return src;
+  }
+  return shots.get(id);
+}
+function loadShots(box) {
+  for (const b of box.querySelectorAll('[data-shot]')) {
+    const i = b.querySelector('img'),
+      id = b.dataset.shot;
+    if (shots.has(id)) i.src = shots.get(id);
+    else
+      getShot(id).then(
+        (src) => (i.src = src),
+        () => b.classList.add('failed'),
+      );
+  }
+}
+// The open note: { id, user, text, note, had, shots }. note and had are what the server had when it was opened, and
+// shots are the photos in the window: { id, src } where src is set only for new ones. Opening another note makes a
+// new object, so a save that is still running keeps its own data.
+let pad = { shots: [] },
+  kept = null, // a note that could not be saved because the password stopped working
+  shotJob = Promise.resolve();
+function drawNoteShots() {
+  $('noteshots').innerHTML = pad.shots
+    .map(
+      (s, i) =>
+        `<span data-shot="${esc(s.id)}"><img alt="筆記照片 ${i + 1}"><button type="button" data-drop="${esc(s.id)}" aria-label="移除照片 ${i + 1}">×</button></span>`,
+    )
+    .join('');
+  pad.shots.forEach((s, i) => {
+    if (s.src) $('noteshots').children[i].querySelector('img').src = s.src;
+  });
+  $('noteshots')
+    .querySelectorAll('[data-shot]')
+    .forEach((b, i) => {
+      if (pad.shots[i].src) b.removeAttribute('data-shot');
+    });
+  loadShots($('noteshots'));
+}
+function addShots(files) {
+  const n = pad;
+  shotJob = shotJob.then(async () => {
+    for (const f of files) {
+      if (pad !== n || !$('notedlg').open) return;
+      if (pad.shots.length >= MAX_SHOTS) {
+        $('notemsg').textContent = `每家店最多 ${MAX_SHOTS} 張照片。`;
+        return;
+      }
+      $('notemsg').textContent = '處理照片中…';
+      try {
+        let src = '';
+        // The server takes about 500 KB per photo, so shrink detailed photos further.
+        for (const [size, quality] of [
+          [1280, 0.75],
+          [1280, 0.55],
+          [960, 0.5],
+        ]) {
+          src = await shrink(f, size, quality);
+          if (src.length < 690000) break;
+        }
+        if (pad !== n || !$('notedlg').open) return;
+        pad.shots.push({ id: crypto.randomUUID(), src });
+        $('notemsg').textContent = '';
+        drawNoteShots();
+      } catch (e) {
+        $('notemsg').textContent = '這張照片讀不出來，請改用 JPG 或 PNG。';
+      }
+    }
+  });
+  return shotJob;
+}
+// Send new and removed photos. Each success is recorded at once, so a retry sends only what is left.
+async function saveShots(n) {
+  const k = key,
+    { id } = n,
+    has = (x) => (saved.get(id) || BLANK).photos.includes(x),
+    done = (change) => {
+      if (k !== key) throw Error('已經登出。');
+      const photos = change((saved.get(id) || BLANK).photos);
+      for (const m of [saved, own]) m.set(id, { ...(m.get(id) || BLANK), photos });
+      remember();
+    };
+  version++;
+  sending++;
+  try {
+    // Remove only what was removed in this window, so photos added on another device stay.
+    for (const x of n.had.filter((x) => has(x) && !n.shots.some((s) => s.id === x))) {
+      await api('/photos/' + encodeURIComponent(x), k, undefined, 'DELETE');
+      done((all) => all.filter((y) => y !== x));
+      shots.delete(x);
+    }
+    for (const s of n.shots.filter((s) => s.src && !has(s.id))) {
+      await api(
+        `/photos/${s.id}?place=${encodeURIComponent(id)}`,
+        k,
+        s.src.slice(s.src.indexOf(',') + 1),
+      );
+      shots.set(s.id, s.src);
+      done((all) => [...all, s.id]);
+    }
+  } catch (e) {
+    if (e.denied && k === key) setKey('');
+    throw e;
+  } finally {
+    sending--;
+    settle();
+  }
+}
+async function onMark(act, id) {
+  if (act === 'note') {
+    const { note, photos } = own.get(id) || BLANK;
+    pad =
+      kept?.id === id && kept.user === me.id
+        ? kept
+        : { id, user: me.id, text: note, note, had: photos, shots: photos.map((x) => ({ id: x })) };
+    kept = null;
+    $('notet').textContent = nameOf(id);
+    $('notein').value = pad.text;
+    $('notemsg').textContent = $('notefile').value = '';
+    $('notedlg').querySelector('.row button').disabled = !!pad.saving;
+    drawNoteShots();
+    $('notedlg').showModal();
+  } else if (act === 'visited') {
+    // A rating only makes sense for a place I have been to, so the two change together.
+    const m = own.get(id) || BLANK;
+    saveOrTell(id, m.visited ? { visited: false, rating: 0 } : { visited: true });
+  } else if (act === 'good' || act === 'bad') {
+    const n = act === 'good' ? 1 : -1,
+      { rating, visited: seenIt } = own.get(id) || BLANK;
+    const done = await saveOrTell(id, rating === n ? { rating: 0 } : { visited: true, rating: n });
+    if (done && rating !== n && skipped({ id }))
+      toast(`「${nameOf(id)}」已從清單隱藏，關掉上面的「${HIDE_BAD[hiding()]}」就看得到。`, () =>
+        saveOrTell(id, { visited: seenIt, rating }),
+      );
+  } else if (act === 'restore') {
+    if (await saveOrTell(id, { hidden: false })) toast('已復原「' + nameOf(id) + '」。');
+  } else if (sure !== id) {
+    sure = id;
+    drawSel();
+  } else {
+    sure = '';
+    if (await saveOrTell(id, { hidden: true }))
+      toast('已刪除「' + nameOf(id) + '」。', () => onMark('restore', id));
+  }
+}
+$('notedlg').querySelector('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const n = pad,
+    b = $('notedlg').querySelector('.row button'),
+    text = $('notein').value.trim(),
+    shown = () => pad === n && $('notedlg').open;
+  if (n.saving) return;
+  if (!key) return ($('notemsg').textContent = LOST);
+  n.saving = b.disabled = true;
+  $('notemsg').textContent = '儲存中…';
+  try {
+    await shotJob; // photos still being prepared
+    if (shown()) $('notemsg').textContent = '儲存中…';
+    // Send the text only if it was changed here, so an older window cannot undo a newer note.
+    if (text !== n.note) {
+      await save(n.id, { note: text });
+      n.note = text;
+    }
+    await saveShots(n);
+    if (shown()) $('notedlg').close();
+  } catch (x) {
+    const why = x.denied ? LOST : '沒有存到，內容還在上面。' + x.message;
+    if (shown()) $('notemsg').textContent = why;
+    else toast('「' + nameOf(n.id) + '」的筆記沒有存到。' + x.message);
+  }
+  n.saving = false;
+  if (pad === n) b.disabled = false;
+};
+$('keydlg').querySelector('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const k = $('keyin').value.trim();
+  $('keymsg').textContent = '登入中…';
+  try {
+    // Only plain ASCII can be sent in a header.
+    if (!/^[\x21-\x7e]+$/.test(k)) throw Error('同步密碼不對。');
+    const list = await api('/marks', k);
+    setKey(k);
+    readSaved(list);
+    toast('已登入：' + me.name);
+    remember();
+    $('keydlg').close();
+    draw();
+  } catch (x) {
+    $('keymsg').textContent = x.message;
+  }
+};
+$('notefile').onchange = (e) => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  addShots(files);
+};
+$('notedlg').addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+  if (files.length) {
+    e.preventDefault();
+    addShots(files);
+  }
+});
+$('noteshots').onclick = (e) => {
+  const b = e.target.closest('[data-drop]');
+  if (!b) return;
+  pad.shots = pad.shots.filter((s) => s.id !== b.dataset.drop);
+  $('notemsg').textContent = '';
+  drawNoteShots();
+};
+for (const d of ['keydlg', 'notedlg', 'medlg', 'listdlg'])
+  $(d).querySelector('[data-close]').onclick = () => $(d).close();
+$('owner').onclick = () => {
+  if (key) return openAccount();
+  $('keyin').value = $('keymsg').textContent = '';
+  $('keydlg').showModal();
+};
+// Account window: who I am and signing out; for the owner also names, friends and their passwords.
+let removing = '';
+function openAccount() {
+  removing = '';
+  $('memsg').textContent = $('invite').innerHTML = $('palname').value = '';
+  drawAccount();
+  $('medlg').showModal();
+}
+function openWatch() {
+  $('listmsg').textContent = '';
+  $('listdlg').showModal();
+  loadWatch();
+}
+// The Google Maps list that is checked for new places, by hand or once a day.
+let finds = [], // new places in the list window
+  listBusy = false, // a change or an AI run started in the list window is still going
+  editingRow = '', // ID of the place whose categories are being changed
+  stopSorting = false;
+const plans = new Map(); // place ID -> { cats, tags, offered, problem, mine }: suggestions, until the place is added
+function planBox(p, plan) {
+  const open = editingRow === p.id,
+    text =
+      (plan.cats.join('・') || '未分類') + (plan.tags.length ? '｜' + plan.tags.join('・') : ''),
+    chips = (kind, all) =>
+      `<div class="chips" data-kind="${kind}">${all.map((v) => chip(v, 0, plan[kind].includes(v))).join('')}</div>`;
+  return `<div class="plan"><div class="say"><span>${plan.mine || plan.problem ? '分類：' : plan.cats.length ? 'AI 建議：' : 'AI 判斷不出來，先放'}<b>${esc(text)}</b></span><button type="button" class="quiet" data-plan aria-expanded="${open}">${open ? '完成' : '修改'}</button></div>${plan.problem ? `<small>${esc(WHY[plan.problem] || plan.problem)}</small>` : ''}${
+    open
+      ? `<p>大類，第一個選的是主要分類</p>${chips(
+          'cats',
+          Object.keys(COLOR).filter((c) => c !== NONE),
+        )}<p>細項</p>${chips('tags', [
+          ...new Set([...subs(plan.cats), ...plan.offered, ...plan.tags]),
+        ])}<input data-newtag aria-label="自創細項" placeholder="自創細項，按 Enter 加入" autocomplete="off">`
+      : ''
+  }</div>`;
+}
+function foundRow(p, on = false) {
+  const plan = plans.get(p.id);
+  return `<div class="line"><label class="check"><input type="checkbox" value="${esc(p.id)}"${on ? ' checked' : ''}><span>${esc(p.name)}${p.note ? `<small>${esc(p.note)}</small>` : ''}</span></label><a href="${esc(p.url)}" target="_blank" rel="noopener">地圖</a></div>${plan ? planBox(p, plan) : ''}`;
+}
+function drawRow(id) {
+  const li = $('foundlist').querySelector(`[data-row="${CSS.escape(id)}"]`),
+    p = finds.find((x) => x.id === id);
+  if (li && p) li.innerHTML = foundRow(p, li.querySelector('.line input').checked);
+}
+function drawWatch({ url, auto, last, waiting: found, skipped }) {
+  $('listurl').value = url;
+  $('listauto').checked = auto;
+  const when =
+    last &&
+    new Date(last.at).toLocaleString(CFG.language, { dateStyle: 'short', timeStyle: 'short' });
+  $('liststate').textContent = !last
+    ? '還沒有檢查過。'
+    : `上次檢查：${when}。` +
+      (last.error
+        ? REFUSED[last.error] || '同步服務出錯，請再試一次。'
+        : (found.length ? `有 ${found.length} 家新店等你確認。` : '沒有新店。') +
+          (last.failed ? `有 ${last.failed} 個項目讀不到。` : '') +
+          (last.complete === false ? '清單沒有讀完整，這次沒有檢查移除的店。' : ''));
+  finds = found;
+  $('foundlist').innerHTML = found
+    .map((p) => `<li data-row="${esc(p.id)}">${foundRow(p)}</li>`)
+    .join('');
+  $('found').hidden = !found.length;
+  $('foundall').checked = false;
+  $('unskip').hidden = !skipped;
+  $('unskip').textContent = `重新列出略過的 ${skipped} 家`;
+  drawFound();
+}
+const chosen = () =>
+  [...$('foundlist').querySelectorAll('.line input:checked')].map((x) => x.value);
+// A failed suggestion can be asked for again, until the owner chooses the categories.
+const unsorted = (id) => !plans.has(id) || !!plans.get(id).problem;
+function drawFound() {
+  const m = data.places.filter(isLeft).length;
+  $('showleft').hidden = !m;
+  $('showleft').textContent = `查看已從清單移除的 ${m} 家`;
+  const n = chosen().length;
+  const rest = chosen().filter(unsorted).length;
+  $('foundadd').textContent = rest ? `讓 AI 分類 ${rest} 家` : `確認加入 ${n} 家`;
+  $('foundadd').disabled = $('foundskip').disabled = listBusy || !n;
+  $('foundall').checked = n > 0 && n === $('foundlist').children.length;
+}
+async function loadWatch() {
+  const k = key;
+  $('liststate').textContent = '';
+  try {
+    const d = await api('/list', k);
+    if (k === key) drawWatch(d);
+  } catch (e) {
+    if (k === key) $('liststate').textContent = e.message;
+  }
+}
+const manageList = (work) => manage(work, 'watch', $('listmsg'));
+const saveWatch = (k) =>
+  api('/list', k, { url: $('listurl').value.trim(), auto: $('listauto').checked });
+$('watch').onsubmit = (e) => {
+  e.preventDefault();
+  if ($('listauto').checked && !$('listurl').value.trim())
+    return ($('listmsg').textContent = REFUSED.no_list);
+  manageList(async (k) => {
+    drawWatch(await saveWatch(k));
+    toast('已儲存清單設定。');
+  });
+};
+const checkNow = async (k) => {
+  $('liststate').textContent = '檢查清單中…';
+  try {
+    await api('/list', k, {}, 'POST');
+  } finally {
+    await loadWatch();
+  }
+};
+$('listnow').onclick = () => {
+  if (!$('listurl').value.trim()) return ($('listmsg').textContent = REFUSED.no_list);
+  manageList(async (k) => {
+    await saveWatch(k);
+    await checkNow(k);
+  });
+};
+$('showleft').onclick = () => {
+  $('listdlg').close();
+  $('clear').onclick();
+  onlyLeft = true;
+  draw();
+  $('list').scrollIntoView();
+};
+$('foundlist').onchange = (e) => {
+  if (e.target.matches('[data-newtag]')) addTags(e.target);
+  drawFound();
+};
+$('foundall').onchange = (e) => {
+  for (const x of $('foundlist').querySelectorAll('.line input')) x.checked = e.target.checked;
+  drawFound();
+};
+$('foundskip').onclick = () => {
+  const ids = chosen();
+  manageList(async (k) => drawWatch(await api('/list/skip', k, { ids }, 'POST')));
+};
+// The first press asks for categories, the second one adds the places with the categories shown.
+$('foundadd').onclick = () => {
+  const ids = chosen(),
+    rest = ids.filter(unsorted);
+  if (rest.length) return manageList((k) => sortFound(rest, k));
+  const confirmed = (kind) => Object.fromEntries(ids.map((id) => [id, plans.get(id)[kind]])),
+    [cats, tags] = [confirmed('cats'), confirmed('tags')];
+  manageList(async (k) => {
+    drawWatch(await api('/list/add', k, { ids, cats, tags }, 'POST'));
+    ids.forEach((id) => plans.delete(id));
+    toast(`已加入 ${ids.length} 家店。`);
+  });
+};
+async function sortFound(ids, k) {
+  const todo = [...ids];
+  let done = 0;
+  stopSorting = false;
+  $('foundstop').hidden = $('foundstop').disabled = false;
+  const work = async () => {
+    while (todo.length && !stopSorting && $('listdlg').open && k === key) {
+      const id = todo.shift();
+      let r;
+      try {
+        r = await suggest(
+          finds.find((p) => p.id === id),
+          k,
+        );
+      } catch (e) {
+        r = { cats: [], tags: [], problem: e.message };
+        if (e.denied) throw e;
+      }
+      plans.set(id, { cats: r.cats, tags: r.tags, offered: r.tags, problem: r.problem });
+      drawRow(id);
+      $('listmsg').textContent = `AI 分類中，完成 ${++done} / ${ids.length} 家…`;
+      // Every other place would fail in the same way, so leave them for the owner to sort.
+      if (r.problem === 'ai_unavailable')
+        for (const rest of todo.splice(0)) {
+          plans.set(rest, { cats: [], tags: [], offered: [], problem: r.problem });
+          drawRow(rest);
+        }
+    }
+  };
+  try {
+    await Promise.all([work(), work(), work()]);
+  } finally {
+    $('foundstop').hidden = true;
+  }
+  // The same button now adds the places, so show the suggestions first.
+  const first = ids.find((id) => plans.has(id));
+  if (!first) return '';
+  $('foundlist')
+    .querySelector(`[data-row="${CSS.escape(first)}"]`)
+    ?.scrollIntoView({ block: 'nearest' });
+  const failed = ids.filter(unsorted).length;
+  if (failed)
+    return `還沒加入。有 ${failed} 家沒有分類好，可以再按一次「讓 AI 分類」，或按「修改」自己選。`;
+  return '分類好了，還沒加入。請先看每家店下方的分類，要改就按「修改」，沒問題再按「確認加入」。';
+}
+$('foundstop').onclick = () => (stopSorting = true);
+$('foundlist').onclick = (e) => {
+  const b = e.target.closest('.plan button');
+  if (!b) return;
+  const id = b.closest('li').dataset.row;
+  if ('plan' in b.dataset) {
+    const old = editingRow;
+    editingRow = old === id ? '' : id;
+    if (old) drawRow(old);
+  } else {
+    const plan = plans.get(id),
+      v = b.dataset.v,
+      { kind } = b.parentNode.dataset;
+    plan[kind] = plan[kind].includes(v) ? plan[kind].filter((c) => c !== v) : [...plan[kind], v];
+    plan.problem = '';
+    plan.mine = true; // changed by the owner
+  }
+  const kind = b.parentNode.dataset.kind; // read before the row is drawn again
+  drawRow(id);
+  drawFound();
+  const row = $('foundlist').querySelector(`[data-row="${CSS.escape(id)}"]`);
+  row
+    .querySelector(
+      kind ? `[data-kind=${kind}] [data-v="${CSS.escape(b.dataset.v)}"]` : '[data-plan]',
+    )
+    ?.focus({ preventScroll: true });
+};
+// Typing a new tag. Enter must not submit the list settings around it.
+const addTags = (box) => {
+  const id = box.closest('li').dataset.row,
+    plan = plans.get(id),
+    more = split(box.value).filter((t) => !plan.tags.includes(t));
+  if (!more.length) return;
+  plan.tags = [...plan.tags, ...more];
+  plan.problem = '';
+  plan.mine = true;
+  plan.offered = [...new Set([...plan.offered, ...more])];
+  drawRow(id);
+};
+$('foundlist').onkeydown = (e) => {
+  if (e.key !== 'Enter' || !e.target.matches('[data-newtag]')) return;
+  e.preventDefault();
+  if (e.isComposing) return;
+  const { row } = e.target.closest('li').dataset;
+  addTags(e.target);
+  drawFound();
+  $('foundlist')
+    .querySelector(`[data-row="${CSS.escape(row)}"] [data-newtag]`)
+    ?.focus();
+};
+$('unskip').onclick = () =>
+  manageList(async (k) => {
+    await api('/list/skip', k, { ids: [] }, 'POST');
+    await checkNow(k);
+  });
+function drawAccount() {
+  $('mename').textContent = '目前登入：' + me.name;
+  $('pals').hidden = !me.owner;
+  if (!me.owner) return;
+  $('myname').value = me.name;
+  $('move').hidden = cloud;
+  const friends = users.filter((u) => u.id !== me.id);
+  $('pallist').innerHTML =
+    friends
+      .map(
+        (u) =>
+          `<li><span>${esc(u.name)}</span><button type="button" class="quiet" data-rekey="${esc(u.id)}">換密碼</button><button type="button" class="quiet" data-remove="${esc(u.id)}">${removing === u.id ? '確定移除？' : '移除'}</button></li>`,
+      )
+      .join('') || '<li><span>還沒有加朋友。</span></li>';
+}
+function showInvite(name, pass) {
+  const text = `${location.origin}${location.pathname}\n同步密碼：${pass}`;
+  $('invite').innerHTML =
+    `<p>${esc(name)}的密碼只會顯示這一次，請現在複製後傳給對方：</p><output>${esc(pass)}</output><button type="button">複製網址和密碼</button>`;
+  $('invite').querySelector('button').onclick = async (e) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      e.target.textContent = '已複製';
+    } catch (x) {
+      $('memsg').textContent = '複製不了，請直接選取上面的密碼。';
+    }
+  };
+}
+// Run one change on the server, then read everything again so the window shows what is stored.
+async function manage(work, area = 'pals', told = $('memsg')) {
+  const k = key,
+    box = $(area).querySelectorAll('button');
+  told.textContent = '處理中…';
+  if (area === 'watch') listBusy = true;
+  box.forEach((b) => (b.disabled = true));
+  try {
+    const note = await work(k); // some changes end with a message for the owner
+    told.textContent = typeof note === 'string' ? note : '';
+  } catch (e) {
+    told.textContent = e.message;
+  }
+  if (area === 'watch') listBusy = false;
+  box.forEach((b) => (b.disabled = false));
+  drawFound();
+  await sync();
+  if (k !== key) return;
+  drawAccount();
+  drawFound();
+}
+$('addpal').onsubmit = (e) => {
+  e.preventDefault();
+  const name = $('palname').value.trim();
+  if (!name) return ($('memsg').textContent = '請填朋友的名字。');
+  $('invite').innerHTML = '';
+  manage(async (k) => {
+    const u = await api('/users', k, { name }, 'POST');
+    $('palname').value = '';
+    showInvite(u.name, u.key);
+  });
+};
+$('rename').onsubmit = (e) => {
+  e.preventDefault();
+  const name = $('myname').value.trim();
+  if (!name) return ($('memsg').textContent = '請填你的名字。');
+  manage((k) => api('/users/' + me.id, k, { name }));
+};
+$('pallist').onclick = (e) => {
+  const { rekey, remove } = e.target.dataset,
+    id = rekey || remove;
+  if (!id) return;
+  const name = users.find((u) => u.id === id)?.name;
+  if (remove && removing !== id) {
+    removing = id;
+    drawAccount();
+    $('memsg').textContent = `移除後，${name}寫的筆記、照片和去過紀錄都會刪除，不能復原。`;
+    $('pallist').querySelector(`[data-remove="${id}"]`)?.focus();
+    return;
+  }
+  removing = '';
+  $('invite').innerHTML = '';
+  manage(async (k) => {
+    if (remove) return api('/users/' + id, k, undefined, 'DELETE');
+    showInvite(name, (await api('/users/' + id, k, { newKey: true })).key);
+  });
+};
+$('move').querySelector('button').onclick = () =>
+  manage(async (k) => {
+    await moveList(k);
+    useList(data.places);
+    cloud = true;
+    drafted = merged = false;
+    store.del('draft');
+    toast('店家資料已經搬到 Cloudflare。');
+  });
+$('signout').onclick = () => {
+  setKey('');
+  draw();
+  toast('已登出，這台裝置上的筆記和去過紀錄已清除。');
+};
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && Date.now() - synced > 30000) sync();
+});
 let seen = '';
 const sig = () => data.places.map((p) => status(p)?.text).join();
 function draw() {
+  editBar();
+  ownerBar();
+  if (!me.owner || !gone.size) bin = false;
+  const anyGood = [...own.values()].some((m) => m.rating > 0);
+  if (visited === 'good' && !anyGood) visited = '';
+  const anyLeft = data.places.some(isLeft);
+  if (!anyLeft) onlyLeft = false;
+  if (bin && !data.places.some((p) => gone.has(p.id))) bin = false;
   const K = count('cats'),
     C = count('city');
   if (!K.some((x) => x[0] === cat)) cat = '';
@@ -1106,30 +2123,79 @@ function draw() {
     chip('營業中', 0, now) +
     PRICE.map((v) =>
       chip(v, 0, prices.includes(v)).replace('>' + esc(v), '>' + esc(money(v))),
-    ).join('');
+    ).join('') +
+    (key
+      ? chip('去過', 0, visited === 'yes') +
+        chip('還沒去', 0, visited === 'no') +
+        (anyGood ? chip(ONLY_GOOD, 0, visited === 'good') : '') +
+        (anyLeft ? chip(ONLY_LEFT, 0, onlyLeft) : '') +
+        (me.owner && gone.size ? chip('已刪除', 0, bin) : '') +
+        '<i class="br"></i>' +
+        chip(HIDE_BAD[hiding()], 0, hiding() !== '0').replace(
+          '<button',
+          `<button class="hollow${hiding() === '2' ? ' anyone' : ''}"`,
+        )
+      : '');
   const st = new Map(data.places.map((p) => [p, status(p)]));
   seen = sig();
   const k = q.trim().toLowerCase();
-  const hit = data.places.filter(
+  let hit = pool().filter(
     (p) =>
       (!cat || p.cats.includes(cat)) &&
       (!city || p.city === city) &&
-      (!now || st.get(p)?.open) &&
+      (!now || !st.get(p) || st.get(p).open) && // null means the hours are not known
       (!prices.length || prices.includes(p.price)) &&
+      (!visited || matches(mine(p))) &&
+      (!onlyLeft || isLeft(p)) &&
       (!tags.length || tags.some((t) => p.tags.includes(t))) &&
-      (!k || [p.name, p.city, p.note, ...p.cats, ...p.tags].join(' ').toLowerCase().includes(k)),
+      (!k ||
+        [
+          p.name,
+          p.city,
+          p.note,
+          mine(p).note,
+          ...theirs(p).map((m) => m.note),
+          ...p.cats,
+          ...p.tags,
+        ]
+          .join(' ')
+          .toLowerCase()
+          .includes(k)),
   );
   if (near) hit.sort((a, b) => (hasPos(a) ? km(a) : 1e9) - (hasPos(b) ? km(b) : 1e9));
-  $('count').textContent = hit.length + ' 家店';
-  $('clear').hidden = !(city || cat || tags.length || k || now || prices.length);
+  // Places without saved hours cannot be checked, so list them after the open ones instead of leaving them out.
+  const unsure = now ? hit.filter((p) => !st.get(p)) : [],
+    known = hit.length - unsure.length;
+  if (unsure.length) hit = [...hit.filter((p) => st.get(p)), ...unsure];
+  $('count').textContent = unsure.length
+    ? `${known} 家營業中，${unsure.length} 家不確定`
+    : hit.length + ' 家店';
+  $('clear').hidden = !(
+    city ||
+    cat ||
+    tags.length ||
+    k ||
+    now ||
+    prices.length ||
+    visited ||
+    onlyLeft ||
+    bin
+  );
   $('list').innerHTML =
-    hit.map((p) => card(p)).join('') ||
+    hit
+      .map(
+        (p, i) =>
+          (unsure.length && i === known
+            ? `<p class="part">這 ${unsure.length} 家沒有存營業時間，${G && CFG.googleListPhotos ? '請看照片下方 Google 的狀態' : '請先確認有沒有開'}。</p>`
+            : '') + card(p),
+      )
+      .join('') ||
     `<p>${esc(loadError || (data.places.length ? '沒有符合的店，換個標籤或清除篩選試試。' : '名單還是空的。在網址後面加上 ?edit 就能新增第一家店。'))}</p>`;
   gthumbs();
   shown = hit;
   drawFrom();
   $('near').setAttribute('aria-pressed', near);
-  const fk = [city, cat, tags, k, now, prices].join('|');
+  const fk = [city, cat, tags, k, now, prices, visited, onlyLeft, bin, hiding()].join('|');
   if (fk !== fitKey) {
     fitKey = fk;
     fit();
@@ -1139,6 +2205,7 @@ function draw() {
 }
 const F = ['name', 'url', 'pos', 'city', 'cats', 'tags', 'price', 'hours', 'note'];
 const read = () => ({ ...Object.fromEntries(F.map((k) => [k, $('f-' + k).value])), photo });
+let offered = []; // tags the AI suggested for the form, still shown after they are switched off
 function picks() {
   const cs = split($('f-cats').value),
     on = split($('f-tags').value);
@@ -1148,13 +2215,17 @@ function picks() {
     .filter((v) => v !== NONE)
     .map((v) => chip(v, 0, cs.includes(v)))
     .join('');
-  $('pick').innerHTML = subs(cs)
+  $('pick').innerHTML = [...new Set([...subs(cs), ...offered, ...on])]
     .map((v) => chip(v, 0, on.includes(v)))
     .join('');
 }
 function open(id, vals) {
   editing = id;
+  before = data.places.find((x) => x.id === id);
   armed = false;
+  opened++;
+  $('ways').hidden = !cloud || !!id;
+  $('save').disabled = false;
   const p = data.places.find((x) => x.id === id);
   const v =
     vals ||
@@ -1166,7 +2237,7 @@ function open(id, vals) {
           hours: showHours(p.hours),
           pos: hasPos(p) ? p.lat + ', ' + p.lng : '',
         }
-      : { city, cats: cat === NONE ? '' : cat });
+      : {});
   // Keep a price that is no longer in config.js, so saving does not erase it.
   $('f-price').querySelector('[data-old]')?.remove();
   if (v.price && !PRICE.includes(v.price)) {
@@ -1178,8 +2249,17 @@ function open(id, vals) {
   job++;
   $('f-photo').value = '';
   setPhoto(v.photo);
+  // A new place needs only its link. Name and location appear when the link does not contain them.
+  $('more').hidden = $('basics').hidden = $('catbox').hidden = !p;
+  $('catlabel').hidden = !p;
+  $('tagbox').hidden = false;
+  offered = [];
+  $('sugmsg').hidden = true;
+  $('save').textContent = '儲存';
+  reading = suggesting = null;
   $('dt').textContent = p ? '編輯店家' : '新增店家';
-  $('del').hidden = !p;
+  // In Cloudflare, only places that no list check covers or that left the list can be deleted here.
+  $('del').hidden = !p || (cloud && !EDIT && p.source !== 'web' && !isLeft(p));
   $('del').textContent = '刪除';
   $('msg').textContent = '';
   $('cl').innerHTML = count('city')
@@ -1197,8 +2277,14 @@ const repo = (() => {
   return `https://github.com/${m[1]}/${d && !/\.html$/.test(d) ? d : m[1] + '.github.io'}`;
 })();
 function editBar() {
-  $('add').hidden = !EDIT;
-  $('editbar').hidden = !EDIT;
+  $('add').hidden = !canEdit();
+  $('editbar').hidden = !EDIT || (cloud && me.owner);
+  $('dl').hidden = cloud;
+  if (cloud) {
+    $('editmsg').textContent = '只有名單主人登入後才能新增和修改店家。';
+    $('drop').hidden = $('up').hidden = true;
+    return;
+  }
   $('editmsg').textContent = drafted
     ? (merged ? '名單在別處更新過，已經合併你的修改。' : '有還沒公開的修改。') +
       '下載後上傳到 GitHub 就會更新。'
@@ -1207,7 +2293,11 @@ function editBar() {
   $('up').hidden = !repo || !drafted;
   if (repo) $('up').href = repo + '/upload';
 }
-function commit(places) {
+let reading = null; // the short link being read, if any
+let before; // the edited place as it was when the form opened
+let opened = 0; // goes up whenever the form opens, so a slow reply cannot close a newer form
+async function commit(places, p) {
+  if (cloud) return publish(p);
   if (!saveDraft(places)) {
     $('msg').textContent =
       '照片太多，瀏覽器存不下。請先下載 places.json，或把照片放進 photos 資料夾。';
@@ -1218,6 +2308,60 @@ function commit(places) {
   $('dlg').close();
   editBar();
   draw();
+}
+const FIELDS = 'name url lat lng placeId city cats tags price hours photo note'.split(' '); // set by the form
+// Store one place in Cloudflare. It is online as soon as this succeeds.
+async function publish(p) {
+  const form = opened;
+  $('save').disabled = true;
+  $('msg').textContent = '儲存中…';
+  version++;
+  sending++;
+  try {
+    const path = '/places/' + encodeURIComponent(p.id);
+    if (editing === p.id && before) {
+      // Send only what was changed in the form, and then read what others changed meanwhile.
+      const [a, b] = [clean(before), clean(p)];
+      const changed = FIELDS.filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
+      await api(path + '?change', key, Object.fromEntries(changed.map((k) => [k, b[k] ?? null])));
+      again = true;
+    } else await api(path, key, clean(p));
+    const known = data.places.some((x) => x.id === p.id);
+    useList(known ? data.places.map((x) => (x.id === p.id ? p : x)) : [p, ...data.places]);
+    if (form === opened) $('dlg').close();
+    toast('已儲存「' + p.name + '」。');
+  } catch (e) {
+    if (form === opened) $('msg').textContent = '沒有存到，內容還在上面。' + e.message;
+    else toast('「' + p.name + '」沒有存到。' + e.message);
+  } finally {
+    if (form === opened) $('save').disabled = false;
+    sending--;
+    settle();
+  }
+}
+function useList(places) {
+  data.places = tidy(places);
+  data.places.forEach(norm);
+  loadError = '';
+  // An old copy must not come back, so drop it when the new one does not fit.
+  if (!store.set('list', JSON.stringify(data.places.map(clean)))) store.del('list');
+}
+// Copy the whole list to Cloudflare in parts. The page keeps using places.json until the last part is stored.
+async function moveList(k) {
+  if (loadError) throw Error(loadError);
+  const parts = [[]];
+  let size = 0;
+  for (const p of data.places.map(clean)) {
+    const n = JSON.stringify(p).length;
+    if (size + n > 400000 && size) {
+      parts.push([]);
+      size = 0;
+    }
+    parts.at(-1).push(p);
+    size += n;
+  }
+  for (const [i, places] of parts.entries())
+    await api('/places', k, { places, done: i === parts.length - 1 }, 'POST');
 }
 $('dl').onclick = () => {
   const a = document.createElement('a');
@@ -1239,26 +2383,190 @@ $('drop').onclick = () => {
   $('drop').dataset.sure = 1;
   $('drop').textContent = '確定放棄？';
 };
+// Tell that a place is already here. A deleted one cannot be seen in the list, so offer to restore it.
+function tellTwin(box, p) {
+  if (!gone.has(p.id)) return (box.textContent = '這家店已經在名單裡了。');
+  box.textContent = '這家店之前刪除過，還在「已刪除」裡。';
+  if (!me.owner) return;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'quiet';
+  b.textContent = '復原到名單';
+  b.onclick = () => {
+    $('dlg').close();
+    onMark('restore', p.id);
+  };
+  box.append(' ', b);
+}
 let link = {};
 $('f-url').oninput = () => {
   const u = $('f-url').value.trim();
   link = readUrl(u);
-  if (link.name) $('f-name').value = link.name;
-  if (link.pos) $('f-pos').value = link.pos.lat + ', ' + link.pos.lng;
+  const fresh = !editing;
+  if (link.name || fresh) $('f-name').value = link.name;
+  if (link.pos || fresh) $('f-pos').value = link.pos ? link.pos.lat + ', ' + link.pos.lng : '';
+  if (fresh) {
+    $('basics').hidden = $('catbox').hidden = true;
+    $('f-cats').value = $('f-tags').value = '';
+    offered = [];
+    $('save').textContent = '儲存';
+  }
+  reading = suggesting = null;
+  const short = /\/\/(maps\.app\.goo\.gl|goo\.gl)\//.test(u);
+  if (short && cloud && key) return (reading = openShort(u));
+  if (/\/placelists\/list\/|!11m\d+!2s/.test(u) && !u.includes('/maps/place/')) {
+    $('urlmsg').textContent =
+      '這是一份清單，不是一家店。' + (cloud ? '請改用上面的「從清單匯入」。' : '');
+    return;
+  }
   $('urlmsg').textContent = !u
     ? ''
-    : /\/\/(maps\.app\.goo\.gl|goo\.gl)\//.test(u)
+    : short
       ? '這是短網址，讀不到店家資料。請在瀏覽器打開它，再複製網址列的完整網址。'
-      : link.name && link.pos
-        ? '已填好店名和位置。'
-        : '';
+      : link.name && link.pos && !link.check
+        ? fresh
+          ? '店家：' + link.name
+          : '已填好店名和位置。'
+        : link.name
+          ? '請確認店名。' +
+            (link.pos ? '' : '這個連結沒有位置，請自己填座標，不然店家不會出現在地圖上。')
+          : link.id
+            ? '這個連結沒有店名，請自己填。'
+            : '';
+  if (!fresh || short) return;
+  if (!link.id) {
+    if (!link.name) return;
+    $('basics').hidden = !!link.pos;
+    if (cloud) chooseCats(WHY.no_id);
+    return;
+  }
+  const twin = data.places.find(
+    (p) => p.id === link.id || (link.placeId && p.placeId === link.placeId),
+  );
+  if (twin) return tellTwin($('urlmsg'), twin);
+  if (cloud && key) suggesting = suggestNew(link);
+  else if (!link.name || !link.pos || link.check) $('basics').hidden = false;
 };
-$('form').onsubmit = (e) => {
+// Links shared from a phone are short, so the Worker looks up the full address.
+// ---- Suggested categories. The owner always confirms them before a place is added. ----
+let suggesting = null; // the suggestion being made for the form, if any
+// The descriptions of the categories are the comments in config.js.
+let described = null;
+const describe = () =>
+  (described ??= fetch('config.js')
+    .then((r) => r.text())
+    .catch(() => '')
+    .then((text) =>
+      Object.keys(COLOR)
+        .filter((c) => c !== NONE)
+        .map((name) => {
+          const at = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const m = text.match(new RegExp(`^\\s*['"]?${at}['"]?\\s*:[^/\\n]*//\\s*(.+)$`, 'm'));
+          return { name, about: (m?.[1] || '').trim().slice(0, 300) };
+        }),
+    ));
+async function suggest(p, k) {
+  const used = [...data.places, ...plans.values()].flatMap((x) => x.tags);
+  const ask = {
+    id: p.id,
+    name: p.name || '',
+    note: p.note || '',
+    categories: await describe(),
+    tags: [...new Set(used)].filter((t) => t.length <= 40).slice(0, 300),
+  };
+  let r = await api('/suggest', k, ask, 'POST');
+  if (r.problem === 'place_unreadable') r = await api('/suggest', k, ask, 'POST');
+  return r;
+}
+const WHY = {
+  no_id: '這個連結沒有店家代碼，AI 查不到，請自己選分類。',
+  ai_unclear: 'AI 的回答看不懂，請再試一次，或自己選分類。',
+  place_unreadable: '讀不到店家資料，請自己選分類。',
+  ai_unavailable: 'AI 現在沒辦法分類，可能是今天的免費額度用完了。請自己選分類。',
+};
+// Show the categories to choose from. The next press on the button confirms them.
+function chooseCats(text) {
+  $('sugmsg').textContent = text;
+  $('catbox').hidden = $('sugmsg').hidden = $('cpick').hidden = $('tagbox').hidden = false;
+  $('save').textContent = '確認加入';
+  picks();
+}
+// Ask for categories as soon as a link is pasted, and fill in the name and location if the link lacks them.
+async function suggestNew(l) {
+  const form = opened,
+    same = () => form === opened && link === l && $('dlg').open;
+  $('catbox').hidden = $('sugmsg').hidden = false;
+  $('cpick').hidden = $('tagbox').hidden = true;
+  $('sugmsg').textContent = 'AI 分類中…';
+  let r;
+  try {
+    r = await suggest(l, key);
+  } catch (e) {
+    r = { cats: [], tags: [], problem: 'place_unreadable' };
+  }
+  if (!same()) return;
+  if ((!l.name || l.check) && r.name) $('f-name').value = r.name;
+  l.placeId ||= r.placeId || '';
+  if (!l.pos && Number.isFinite(r.lat) && Number.isFinite(r.lng))
+    $('f-pos').value = r.lat + ', ' + r.lng;
+  const known = $('f-name').value && $('f-pos').value;
+  if (known) $('urlmsg').textContent = '店家：' + $('f-name').value;
+  $('basics').hidden = !!known;
+  $('f-cats').value = r.cats.join(', ');
+  $('f-tags').value = r.tags.join(', ');
+  offered = r.tags;
+  chooseCats(
+    (WHY[r.problem] ||
+      (r.cats.length
+        ? 'AI 建議的分類如下，可以點選修改，第一個選的是主要分類。'
+        : 'AI 看不出來是哪一類，請自己選分類。')) +
+      (r.type ? `（Google 標示為「${r.type}」）` : ''),
+  );
+}
+async function openShort(u) {
+  $('urlmsg').textContent = '讀取連結中…';
+  const same = () => $('f-url').value.trim() === u;
+  try {
+    const { url } = await api('/link?url=' + encodeURIComponent(u), key);
+    if (!same()) return;
+    $('f-url').value = url;
+    $('f-url').oninput();
+  } catch (e) {
+    if (!same()) return;
+    $('urlmsg').textContent = '讀不到這個短網址，請自己填店名和座標。';
+    $('basics').hidden = false;
+    if (!editing) chooseCats(WHY.no_id);
+  }
+}
+$('form').onsubmit = async (e) => {
   e.preventDefault();
+  const form = opened;
+  $('msg').textContent = '';
+  // Wait until a pasted short link has been read.
+  if (reading) {
+    const asked = $('save').textContent === '確認加入';
+    await reading;
+    if (form !== opened || !$('dlg').open) return;
+    if (!asked && $('save').textContent === '確認加入') return; // categories to confirm just appeared
+  }
+  // Show the suggested categories first. Only a press after that confirms them.
+  if (suggesting && $('save').textContent !== '確認加入') {
+    await suggesting;
+    return;
+  }
   const v = read(),
     name = v.name.trim(),
     url = v.url.trim();
+  if (!editing && !url) {
+    $('msg').textContent = '請貼上 Google 地圖連結。';
+    return $('f-url').focus();
+  }
   if (!name) {
+    if (!editing && $('basics').hidden) {
+      if (!$('urlmsg').textContent)
+        $('msg').textContent = '這個連結讀不到店家。請在 Google 地圖打開那家店，再複製連結。';
+      return $('f-url').focus();
+    }
     $('msg').textContent = '請填店名。';
     return $('f-name').focus();
   }
@@ -1276,14 +2584,25 @@ $('form').onsubmit = (e) => {
   const loc = v.pos.trim() ? parsePos(v.pos) : urlPos(url),
     old = data.places.find((p) => p.id === editing),
     fresh = !old || url !== old.url,
-    info = fresh ? readUrl(url) : {};
-  if (
-    info.id &&
-    data.places.some((p) => p !== old && (p.id === info.id || p.placeId === info.placeId))
-  ) {
-    $('msg').textContent = '這家店已經在名單裡了。';
-    return;
+    info = fresh ? readUrl(url) : {},
+    twin =
+      info.id &&
+      data.places.find((p) => p !== old && (p.id === info.id || p.placeId === info.placeId));
+  if (twin) return tellTwin($('msg'), twin);
+  // Some links hold only the ID. Take the place ID from the suggestion or from the place itself.
+  if (info.id && !info.placeId) {
+    if (link.id === info.id) info.placeId = link.placeId;
+    if (old && [old.id, readUrl(old.url).id].includes(info.id)) info.placeId = old.placeId;
   }
+  // Without an ID in the link, the same name within about 200 meters is taken to be the same place.
+  const near200 = (p) =>
+    Math.hypot(p.lat - loc.lat, (p.lng - loc.lng) * Math.cos((loc.lat * Math.PI) / 180)) < 0.0018;
+  const same =
+    !old &&
+    !info.id &&
+    loc &&
+    data.places.find((p) => p.name.trim() === name && hasPos(p) && near200(p));
+  if (same) return tellTwin($('msg'), same);
   if (v.pos.trim() && !loc) {
     $('msg').textContent = '座標要像 22.9971, 120.2133 這樣。';
     return $('f-pos').focus();
@@ -1304,14 +2623,20 @@ $('form').onsubmit = (e) => {
     photo: v.photo || undefined,
     note: v.note.trim(),
   };
+  if (!old) p.source = 'web'; // list checks leave these places alone (worker/index.js)
   norm(p);
-  commit(old ? data.places.map((x) => (x === old ? p : x)) : [p, ...data.places]);
+  commit(old ? data.places.map((x) => (x === old ? p : x)) : [p, ...data.places], p);
 };
 $('del').onclick = () => {
   if (!armed) {
     armed = true;
     $('del').textContent = '確定刪除？';
     return;
+  }
+  if (cloud) {
+    $('dlg').close();
+    sure = editing;
+    return onMark('delete', editing);
   }
   commit(data.places.filter((p) => p.id !== editing));
 };
@@ -1332,6 +2657,13 @@ $('dlg').addEventListener('paste', (e) => {
 $('big').onclick = () => $('big').close();
 $('cancel').onclick = () => $('dlg').close();
 $('add').onclick = () => open(null);
+for (const b of document.querySelectorAll('[data-way]'))
+  b.onclick = () => {
+    if (b.getAttribute('aria-pressed') === 'true') return;
+    b.closest('dialog').close();
+    if (b.dataset.way === 'list') openWatch();
+    else open(null);
+  };
 $('f-tags').oninput = $('f-cats').oninput = picks;
 for (const [box, f] of [
   ['pick', 'f-tags'],
@@ -1354,6 +2686,26 @@ $('list').onclick = $('sel').onclick = (e) => {
     turn(+d);
     $('sel').querySelector(`[data-turn="${d}"]`)?.focus({ preventScroll: true });
     return;
+  }
+  const mk = e.target.closest('[data-mark]');
+  if (mk) {
+    const { mark: act, of: id } = mk.dataset;
+    onMark(act, id);
+    if (act !== 'note')
+      $('sel').querySelector(`[data-mark="${act}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  const shot = e.target.closest('[data-shot]');
+  if (shot) {
+    const i = $('big').querySelector('img');
+    return getShot(shot.dataset.shot).then(
+      (src) => {
+        i.src = src;
+        i.alt = '筆記照片';
+        $('big').showModal();
+      },
+      () => toast('照片載入不了，請稍後再試。'),
+    );
   }
   const g = e.target.closest('[data-pic]');
   if (g) {
@@ -1407,7 +2759,20 @@ $('state').onclick = (e) => {
   if (!b) return;
   const v = b.dataset.v;
   if (v === '營業中') now = !now;
-  else prices = prices.includes(v) ? prices.filter((x) => x !== v) : [...prices, v];
+  else if (v === '去過') visited = visited === 'yes' ? '' : 'yes';
+  else if (v === '還沒去') visited = visited === 'no' ? '' : 'no';
+  else if (v === ONLY_GOOD) visited = visited === 'good' ? '' : 'good';
+  else if (Object.values(HIDE_BAD).includes(v)) {
+    // One button, three steps: mine, anyone's, off. Without friends' records there is no "anyone".
+    hideBad = { 0: '1', 1: others.size ? '2' : '0', 2: '0' }[hiding()];
+    store.set('hidebad', hideBad);
+  } else if (v === ONLY_LEFT) {
+    onlyLeft = !onlyLeft;
+    if (onlyLeft) bin = false;
+  } else if (v === '已刪除') {
+    bin = !bin;
+    if (bin) onlyLeft = false;
+  } else prices = prices.includes(v) ? prices.filter((x) => x !== v) : [...prices, v];
   draw();
   refocus('state', v);
 };
@@ -1428,10 +2793,14 @@ $('clear').onclick = () => {
   tags = [];
   now = false;
   prices = [];
+  visited = '';
+  onlyLeft = bin = false;
   q = $('q').value = '';
   draw();
   $('q').focus();
 };
 editBar();
+ownerBar();
 draw();
 mapStart();
+sync();
